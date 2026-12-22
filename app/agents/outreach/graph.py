@@ -39,9 +39,16 @@ SEND_TOOL = "coldmail.send_email"
 MAX_REVISIONS = 8
 
 
+class Edit(BaseModel):
+    find: str
+    replace: str = ""
+
+
 class Revision(BaseModel):
-    subject: str
-    body: str
+    """Targeted edits to the draft, applied by code, so the rest of my template stays as is."""
+
+    subject: str | None = None
+    edits: list[Edit] = []
 
 
 NEXT_STEP = {"new": "reach_out", "sent": "follow_up_1", "follow_up_1": "follow_up_2"}
@@ -590,7 +597,15 @@ def build_graph(ctx: AgentContext, checkpointer=None):
                     "thread_id": thread_id,
                     "past_chats": d.get("chat_notes") or [],
                 },
-                note="DRY RUN: nothing will be sent" if settings.outreach.dry_run else None,
+                note=" · ".join(
+                    n
+                    for n in (
+                        d.get("revision_note"),
+                        "DRY RUN: nothing will be sent" if settings.outreach.dry_run else None,
+                    )
+                    if n
+                )
+                or None,
                 revisable=state.get("revisions", 0) < MAX_REVISIONS,
             )
         )
@@ -630,13 +645,23 @@ def build_graph(ctx: AgentContext, checkpointer=None):
             ),
         ]
         cfg = config if settings.langfuse.trace_drafts else without_tracing(config)
+        d.pop("revision_note", None)
         try:
             out = await structured(
                 ctx.gateway, Revision, msgs, node="outreach_revise", config=cfg, thinking=False
             )
-            d["subject"], d["body"] = out.subject.strip() or d["subject"], out.body.strip()
         except StructuredOutputError:
-            pass  # keep the draft; the card comes back unchanged and I can edit it myself
+            d["revision_note"] = (
+                "Couldn't work out that change; nothing changed. Rephrase or [e]dit."
+            )
+            return {"draft": d, "revisions": state.get("revisions", 0) + 1, "decision": {}}
+        body, applied, missed = apply_edits(d["body"], out.edits, add_only=is_addition(instruction))
+        subject = (out.subject or "").strip()
+        subject_changed = bool(subject) and subject != d["subject"]
+        d["body"] = body
+        if subject_changed:
+            d["subject"] = subject
+        d["revision_note"] = revision_note(len(applied), missed, subject_changed)
         return {"draft": d, "revisions": state.get("revisions", 0) + 1, "decision": {}}
 
     async def send(state: State, config: RunnableConfig) -> dict:
@@ -772,3 +797,119 @@ def summarize(result: dict) -> str:
     if r.action == "skipped":
         return f"Nothing to send to {who}: {r.reason}."
     return f"Sending to {who} failed: {r.reason}"
+
+
+# ---- revising a draft by targeted edits ----------------------------------------------------
+
+SENTENCE_RE = re.compile(r"[^.!?\n]+(?:[.!?]+[\"')\]]*|$)")
+
+
+def _norm(text: str) -> str:
+    text = text.replace("\u2019", "'").replace("\u2018", "'").replace("\u201c", '"')
+    return re.sub(r"\s+", " ", text.replace("\u201d", '"')).strip().lower()
+
+
+def _sentence_spans(body: str) -> list[tuple[int, int]]:
+    spans = []
+    for m in SENTENCE_RE.finditer(body):
+        start, end = m.start(), m.end()
+        while start < end and body[start] in " \t":
+            start += 1
+        if body[start:end].strip():
+            spans.append((start, end))
+    return spans
+
+
+def _locate(body: str, find: str) -> tuple[int, int] | None:
+    """Where `find` is in the body: an exact unique match, else the one sentence (or run of
+    up to three sentences on a line) that is clearly the closest. None if unsure."""
+    import difflib
+
+    if body.count(find) == 1:
+        i = body.index(find)
+        return i, i + len(find)
+    if body.count(find) > 1:
+        return None
+    target = _norm(find)
+    if not target:
+        return None
+    spans = _sentence_spans(body)
+    scored: list[tuple[float, tuple[int, int]]] = []
+    for i in range(len(spans)):
+        for j in range(i, min(i + 3, len(spans))):
+            start, end = spans[i][0], spans[j][1]
+            if "\n" in body[start:end].strip():
+                break
+            ratio = difflib.SequenceMatcher(None, target, _norm(body[start:end])).ratio()
+            scored.append((ratio, (start, end)))
+    if not scored:
+        return None
+    scored.sort(key=lambda t: t[0], reverse=True)
+    best, span = scored[0]
+    if best < 0.8:
+        return None
+    rivals = [s for r, s in scored[1:] if r > best - 0.05 and not _overlaps(s, span)]
+    return None if rivals else span
+
+
+def _overlaps(a: tuple[int, int], b: tuple[int, int]) -> bool:
+    return a[0] < b[1] and b[0] < a[1]
+
+
+ADD_RE = re.compile(r"^\s*(?:please\s+)?(?:also\s+)?(?:add|include|append|insert)\b", re.I)
+
+
+def is_addition(instruction: str) -> bool:
+    """'add that I ...' keeps what is there; 'say X instead of Y' does not."""
+    return bool(ADD_RE.match(instruction)) and "instead" not in instruction.lower()
+
+
+def apply_edits(
+    body: str, edits: list[Edit], *, add_only: bool = False
+) -> tuple[str, list[str], list[str]]:
+    """Apply find/replace edits; text I didn't ask to change stays byte-for-byte the same.
+    `add_only`: I asked to add something, so a replacement never drops the text it targets.
+    Returns (new body, applied finds, finds that couldn't be placed)."""
+    applied: list[str] = []
+    missed: list[str] = []
+    for e in edits:
+        find, repl = e.find.strip(), e.replace.strip()
+        if not find or find == repl:
+            continue
+        span = _locate(body, find)
+        if span is None:
+            missed.append(find)
+            continue
+        start, end = span
+        if add_only and _norm(body[start:end]) not in _norm(repl):
+            if not repl:
+                missed.append(find)
+                continue
+            repl = body[start:end].rstrip() + " " + repl
+        if not repl:
+            line_start = body.rfind("\n", 0, start) + 1
+            line_end = body.find("\n", end)
+            line_end = len(body) if line_end == -1 else line_end
+            if not body[line_start:start].strip() and not body[end:line_end].strip():
+                start, end = line_start, min(line_end + 1, len(body))  # drop the whole line
+            elif end < len(body) and body[end] == " ":  # take one neighbouring space
+                end += 1
+            elif start > 0 and body[start - 1] == " ":
+                start -= 1
+        body = body[:start] + repl + body[end:]
+        applied.append(find)
+    body = re.sub(r"\n{3,}", "\n\n", body).strip()
+    return body, applied, missed
+
+
+def revision_note(applied: int, missed: list[str], subject_changed: bool) -> str:
+    parts = []
+    if applied or subject_changed:
+        what = [f"{applied} part{'s' if applied != 1 else ''}"] if applied else []
+        if subject_changed:
+            what.append("the subject")
+        parts.append(f"Changed {' and '.join(what)}; the rest of the template is unchanged.")
+    if missed:
+        quoted = "; ".join(f'"{m[:60]}"' for m in missed[:3])
+        parts.append(f"Couldn't find {quoted} in the draft. Rephrase or [e]dit.")
+    return " ".join(parts) or "No change made. Say which sentence to change, or [e]dit."

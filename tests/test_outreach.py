@@ -323,15 +323,15 @@ async def test_chat_turn_pauses_for_approval_and_resumes(
 
 
 async def test_change_by_talking_then_approve(fake_llm, gateway_factory, pg_engine, coldmail):
-    """[c]hange: I tell the agent what to change, it rewrites, the card comes back, I approve."""
+    """[c]hange: I tell the agent what to change, only that part changes, I approve."""
+    added = "reach_out body. I built evaluation tooling at Bosch."
 
     def llm(body):
         system = body["messages"][0]["content"]
         if system.startswith("You revise a cold email"):
             assert "mention my Bosch evaluation work" in body["messages"][-1]["content"]
-            return stream_reply(
-                json.dumps({"subject": "ML evaluation engineer", "body": "Short and specific."})
-            )
+            edit = {"find": "reach_out body", "replace": added}
+            return stream_reply(json.dumps({"subject": None, "edits": [edit]}))
         return handler(body)
 
     fake_llm.handler = llm
@@ -349,13 +349,15 @@ async def test_change_by_talking_then_approve(fake_llm, gateway_factory, pg_engi
     assert out.status == "interrupted" and not coldmail
     ev2 = await first_approval(events)
     assert ev2.payload["approval_id"] != ev.payload["approval_id"]
-    assert ev2.payload["tool_args"]["body"] == "Short and specific."
-    assert ev2.payload["tool_args"]["subject"] == "ML evaluation engineer"
+    before, after = ev.payload["tool_args"], ev2.payload["tool_args"]
+    assert after["body"] == before["body"].replace("reach_out body", added)
+    assert after["subject"] == before["subject"]  # not asked to change it
+    assert "rest of the template is unchanged" in ev2.payload["note"]
     old = await approvals.get(ev.payload["approval_id"])
     assert old.status == "revised"
     dec2 = await approvals.decide(ev2.payload["approval_id"], "approved")
     out, _ = await run(graph, gw, pg_engine, "v1", resume=dec2)
-    assert out.status == "ok" and coldmail[-1]["body"] == "Short and specific."
+    assert out.status == "ok" and coldmail[-1]["body"] == after["body"]
 
 
 async def test_new_person_from_chat_without_profile(fake_llm, gateway_factory, pg_engine, coldmail):
@@ -446,3 +448,67 @@ def test_pick_category():
     assert pick_category("ML", cats) == cats[0]
     assert pick_category("agentic", cats) == cats[0]
     assert pick_category(None, cats) is None
+
+
+TEMPLATE = (
+    "Hi Sam,\n\n"
+    "I came across your work as Perception Lead at Rivian. I'm in my final semester of the MS "
+    "in AI program at Northeastern University, graduating in December 2026. I'd love to learn "
+    "about ML openings at Rivian.\n\n"
+    "Portfolio: https://example.com\n\n"
+    "Best,\nVishwajeet"
+)
+
+
+def test_apply_edits_keeps_the_template():
+    from app.agents.outreach.graph import Edit, apply_edits
+
+    find = (
+        "I'm in my final semester of the MS in AI program at Northeastern University, "
+        "graduating in December 2026."
+    )
+    new = "I recently completed my MS in AI at Northeastern University (December 2026)."
+    body, applied, missed = apply_edits(TEMPLATE, [Edit(find=find, replace=new)])
+    assert body == TEMPLATE.replace(find, new) and applied == [find] and not missed
+
+    # the model misquotes a little (curly quote, dropped word): the closest sentence is used
+    sloppy = "I\u2019m in my final semester of the MS in AI program at Northeastern, graduating in December 2026."
+    body, applied, _ = apply_edits(TEMPLATE, [Edit(find=sloppy, replace=new)])
+    assert body == TEMPLATE.replace(find, new) and applied
+
+    # deleting a sentence leaves no double space; everything else is untouched
+    body, _, _ = apply_edits(TEMPLATE, [Edit(find=find, replace="")])
+    assert "Rivian. I'd love" in body and body.startswith("Hi Sam,") and "  " not in body
+
+    # text that isn't in the draft, or is ambiguous, changes nothing
+    body, applied, missed = apply_edits(
+        TEMPLATE,
+        [
+            Edit(find="I led a team of 40 at Waymo.", replace="x"),
+            Edit(find="Rivian", replace="Lucid"),
+        ],
+    )
+    assert body == TEMPLATE and not applied and len(missed) == 2
+
+
+def test_apply_edits_adding_and_deleting_lines():
+    from app.agents.outreach.graph import Edit, apply_edits, is_addition
+
+    body = "Dear Sam,\n\nI'm exploring ML roles.\n\nAt Bosch:\n\t1. Evals\n\t2. VLMs\n\t3. Prompts\n\nBest,\nV"
+    # "add ..." -> the model replaced the sentence; code keeps it and appends the new text
+    assert is_addition("add that I'm into perception") and not is_addition("add X instead of Y")
+    edit = Edit(find="I'm exploring ML roles.", replace="I'm especially interested in perception.")
+    out, applied, _ = apply_edits(body, [edit], add_only=True)
+    assert "I'm exploring ML roles. I'm especially interested in perception." in out and applied
+    # deleting a whole bullet removes its line, not just its text
+    out, _, _ = apply_edits(body, [Edit(find="3. Prompts", replace="")])
+    assert out == body.replace("\t3. Prompts\n", "")
+
+
+def test_revision_note():
+    from app.agents.outreach.graph import revision_note
+
+    assert "unchanged" in revision_note(1, [], False)
+    assert "the subject" in revision_note(0, [], True)
+    assert "Couldn't find" in revision_note(0, ["foo"], False)
+    assert revision_note(0, [], False).startswith("No change made")
