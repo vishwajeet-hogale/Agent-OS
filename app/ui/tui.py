@@ -215,6 +215,15 @@ class TuiSink:
             )
 
 
+def attach_label(args: dict) -> str:
+    """'VishwajeetHogaleRivian.pdf (your VishwajeetHogalePerception.pdf)', or the file name."""
+    if not args.get("attachment_path"):
+        return "-"
+    real = Path(str(args["attachment_path"])).name
+    sent = args.get("attachment_name")
+    return f"{sent}  (your {real})" if sent and sent != real else real
+
+
 def render_approval(console: Console, event_payload: dict, agent: str) -> None:
     kind = event_payload.get("kind")
     shown = event_payload.get("tool_args") or {}
@@ -230,12 +239,14 @@ def render_approval(console: Console, event_payload: dict, agent: str) -> None:
             str(shown.get("subject", "")),
             "\n",
             ("Attach:  ", "bold"),
-            Path(str(shown["attachment_path"])).name if shown.get("attachment_path") else "-",
+            attach_label(shown),
             "\n",
         )
         note = event_payload.get("note")
         body = Text(str(shown.get("body", "")))
         parts: list[RenderableType] = [head, Text(""), body]
+        if why := info.get("resume"):
+            parts += [Text(""), Text(f"Resume: {why}", style="dim")]
         if past := info.get("past_chats"):
             lines = "\n".join(f"  {p}" for p in past)
             parts += [Text(""), Text(f"From past chats:\n{lines}", style="dim")]

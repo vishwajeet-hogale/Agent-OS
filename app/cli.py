@@ -24,6 +24,8 @@ gmail_app = typer.Typer(help="Gmail (read-only) for the inbox watcher")
 app.add_typer(gmail_app, name="gmail")
 memory_app = typer.Typer(help="Long-term chat memory (past sessions, searchable by agents)")
 app.add_typer(memory_app, name="memory")
+resumes_app = typer.Typer(help="Resume index (keyword + semantic) over my resume folders")
+app.add_typer(resumes_app, name="resumes")
 console = Console()
 
 
@@ -341,6 +343,58 @@ async def _print_recall(store, query: str, k: int = 5) -> None:
         )
         console.print(escape(h.content[:600]) + ("…" if len(h.content) > 600 else ""))
         console.print()
+
+
+@resumes_app.command("index")
+def resumes_index(
+    folder: str = typer.Option(None, help="Index only this folder (default: all resume folders)"),
+) -> None:
+    """Build or refresh the resume index; only new or changed PDFs are read and embedded."""
+    settings, secrets = _settings(), get_secrets()
+
+    async def go() -> None:
+        from app.bootstrap import open_app
+        from app.tools.vectors import index_resumes
+
+        async with open_app(settings, secrets, require_db=True, with_mcp=False):
+            with console.status("indexing resumes (first run embeds every PDF)…"):
+                out = await index_resumes(folder)
+        console.print(
+            f"[green]Indexed[/] {len(out['added'])} new, {len(out['updated'])} changed, "
+            f"{len(out['removed'])} removed, {out['unchanged']} unchanged · {out['chunks']} chunks"
+            f" · folders: {', '.join(out['folders'])}"
+        )
+        if out["failed"]:
+            console.print(f"[yellow]Could not read:[/] {', '.join(out['failed'][:20])}")
+
+    asyncio.run(go())
+
+
+@resumes_app.command("search")
+def resumes_search(
+    query: str = typer.Argument(..., help="e.g. 'perception lidar tracking' or a pasted JD"),
+    k: int = typer.Option(8, help="How many resumes"),
+    mode: str = typer.Option("hybrid", help="hybrid | keyword | semantic"),
+) -> None:
+    """Which resumes match a text (keywords + meaning)."""
+    settings, secrets = _settings(), get_secrets()
+
+    async def go() -> None:
+        from rich.table import Table
+
+        from app.bootstrap import open_app
+        from app.tools.vectors import search_resumes
+
+        async with open_app(settings, secrets, require_db=True, with_mcp=False):
+            hits = await search_resumes(query, mode=mode)
+        table = Table("resume", "meaning", "keywords", "fused")
+        for h in hits[:k]:
+            table.add_row(
+                h["variant"], f"{h['score']:.3f}", f"{h['keyword']:.3f}", f"{h['fused']:.4f}"
+            )
+        console.print(table)
+
+    asyncio.run(go())
 
 
 @memory_app.command("search")

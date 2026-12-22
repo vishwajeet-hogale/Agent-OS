@@ -16,6 +16,8 @@ tools:
   - coldmail.send_email
   - gmail.search_threads
   - chats.search
+  - resumes.index
+  - resumes.search
 depends_on:
   resume_matcher: { resume_file: top_file }
 trigger: both
@@ -25,3 +27,4 @@ examples:
   - "cold email the recruiter in ~/Downloads/jane.pdf, her email is jane@acme.com"
   - "follow up with Ada Lovelace"
   - "email Jane Doe at Acme, jane@acme.com, she leads their perception team"
+  - "cold email sam@rivian.com, Sam Lee, Perception Engineer at Rivian, use my Perception resume"

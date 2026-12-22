@@ -20,6 +20,7 @@ from langgraph.types import interrupt
 from pydantic import BaseModel
 
 from app.agents.context import AgentContext
+from app.agents.outreach import resume_pick
 from app.agents.outreach.schemas import OutreachInput, OutreachResult, ParsedProfile
 from app.llm.gateway import STRUCTURED_TAG
 from app.llm.structured import StructuredOutputError, structured
@@ -208,7 +209,8 @@ def build_graph(ctx: AgentContext, checkpointer=None):
             step=state.get("step"),
             category=d.get("category"),
             subject=d.get("subject"),
-            attachment=Path(d["attachment_path"]).name if d.get("attachment_path") else None,
+            attachment=d.get("attachment_name")
+            or (Path(d["attachment_path"]).name if d.get("attachment_path") else None),
             status=(state.get("outreach") or {}).get("status"),
             **extra,
         )
@@ -499,8 +501,14 @@ def build_graph(ctx: AgentContext, checkpointer=None):
         outreach = state.get("outreach") or {}
         profile = state.get("profile") or {}
         cats = [c["category"] for c in await categories(config)]
-        category = pick_category(profile.get("template_hint"), cats) or (
-            outreach.get("category") or profile.get("category")
+        inp = OutreachInput.model_validate(state["input"])
+        resume = await choose_resume(contact, profile, inp, config)
+        resume_hint = settings.outreach.resume.template_for.get(resume.variant) if resume else None
+        category = (
+            pick_category(profile.get("template_hint"), cats)
+            or outreach.get("category")  # a follow-up keeps the first email's template
+            or pick_category(resume_hint, cats)
+            or profile.get("category")
         )
         if category not in cats:
             category = cats[0]
@@ -529,19 +537,76 @@ def build_graph(ctx: AgentContext, checkpointer=None):
             },
             config=config,
         )
-        resume_file = OutreachInput.model_validate(state["input"]).resume_file
-        attachment = resume_file or rendered.get("attachment_path")
+        attachment = str(resume.path) if resume else rendered.get("attachment_path")
         if blanks := template_blanks(rendered["subject"] + "\n" + rendered["body"]):
             return {"skip_reason": f"the template has empty fields ({blanks}); add the details"}
+        name = (
+            resume_pick.attachment_name(
+                settings.outreach.resume.rename, contact.get("company"), Path(attachment)
+            )
+            if attachment
+            else None
+        )
         return {
             "draft": {
                 "category": category,
                 "subject": rendered["subject"],
                 "body": rendered["body"],
                 "attachment_path": attachment,
+                "attachment_name": name,
+                "resume_reason": (
+                    f"{Path(attachment).name}: {resume.reason}" if resume and attachment else None
+                ),
                 "chat_notes": notes,
             }
         }
+
+    async def choose_resume(
+        contact: dict, profile: dict, inp: OutreachInput, config: RunnableConfig
+    ) -> resume_pick.Pick | None:
+        """The resume from my Resumes folder that fits this person (see resume_pick.py)."""
+        rc = settings.outreach.resume
+        if inp.resume_file:  # the resume matcher already chose, for a job description
+            path = Path(inp.resume_file).expanduser()
+            return resume_pick.Pick(path, path.stem, "chosen by the resume matcher")
+        folders = rc.folders or ([settings.paths.resumes] if settings.paths.resumes else [])
+        if not rc.enabled or not folders:
+            return None
+        found = resume_pick.variants([Path(f).expanduser() for f in folders])
+        if not found:
+            return None
+
+        def pick(v: str, why: str) -> resume_pick.Pick:
+            return resume_pick.Pick(found[v], v, why)
+
+        if inp.resume and (v := resume_pick.by_name(inp.resume, found)) is not None:
+            return pick(v, "you asked for it")
+        company, title = contact.get("company"), contact.get("title") or ""
+        facts = " ".join(str(f) for f in profile.get("facts", []))
+        if m := resume_pick.for_company(company, found, rc, person=f"{title}. {facts}"):
+            return pick(*m)
+        if m := resume_pick.by_focus(title, found, rc):
+            return pick(m[0], f"their title mentions {m[1]}")
+        if facts and (m := resume_pick.by_focus(facts, found, rc)):
+            return pick(m[0], f"their profile mentions {m[1]}")
+        sector = resume_pick.sector_of(company, settings.sectors)
+        if sector and (v := rc.sector_focus.get(sector)) in found:
+            return pick(v, f"{company} is in {sector.replace('_', ' ')}")
+        if facts and "resumes.search" in tools.allowed:
+            try:
+                await tools.call("resumes.index", {}, config=config)
+                hits = await tools.call(
+                    "resumes.search", {"query": f"{title} at {company}. {facts}"}, config=config
+                )
+                ok = {str(found[v].resolve()): v for v in resume_pick.eligible(found, rc)}
+                for h in hits:
+                    if v := ok.get(str(Path(h["file_path"]).expanduser().resolve())):
+                        return pick(v, "closest to their profile")
+            except Exception as e:  # the default below is fine
+                log.info("resume search skipped: %s", e.__class__.__name__)
+        if rc.default in found:
+            return pick(rc.default, "default (nothing more specific matched)")
+        return None
 
     async def chat_notes(contact: dict, config: RunnableConfig) -> list[str]:
         """What I said about this person in past chats (not outreach's own send reports).
@@ -617,6 +682,8 @@ def build_graph(ctx: AgentContext, checkpointer=None):
             "body": d["body"],
             "attachment_path": d.get("attachment_path"),
         }
+        if d.get("attachment_name"):
+            tool_args["attachment_name"] = d["attachment_name"]
         thread_id = (state.get("outreach") or {}).get("gmail_thread_id")
         label = {
             "reach_out": "first email",
@@ -635,6 +702,7 @@ def build_graph(ctx: AgentContext, checkpointer=None):
                     "category": d["category"],
                     "thread_id": thread_id,
                     "past_chats": d.get("chat_notes") or [],
+                    "resume": d.get("resume_reason"),
                 },
                 note=" · ".join(
                     n

@@ -74,9 +74,27 @@ db:
   backup_keep: 14
 
 outreach:
-  dry_run: true                   # render and log, never send
+  dry_run: true                    # render and log, never send
   max_sends_per_day: 15
   follow_up_days: [5, 10]
+  resume:                         # which resume from paths.resumes each cold email attaches
+    enabled: true
+    folders: [~/Desktop/JobHunt/Resumes, ~/Desktop/JobHunt/Downloaded]   # earlier folder wins a name clash
+    default: General              # when nothing below matches
+    focus:                        # variant -> words in the person's title (or profile)
+      Perception: [perception, vision, camera, lidar, radar, sensor, sensing, 3d, mapping, localization, slam, tracking, detection, segmentation]
+      CV: [computer vision, image, video, imaging, visual]
+      Robotics: [robot, robotics, manipulation, motion planning, controls, embedded]
+      Eval: [evaluation, eval, benchmark, benchmarking, quality, safety, red team, testing]
+      Infra: [infra, infrastructure, platform, mlops, llmops, serving, inference, distributed, devops, systems, backend, data engineer]
+      Scenario: [scenario, simulation, simulator]
+    sector_focus:                 # company sector (see sectors below) -> variant
+      autonomous_vehicles: Perception
+    template_for:                 # variant -> email template, unless I name one
+      Perception: computer vision
+      CV: computer vision
+      Robotics: computer vision
+    rename: "VishwajeetHogale.pdf"   # name the recipient sees ({company} allowed); files are not renamed
 
 paths:
   resumes: ~/Desktop/JobHunt/Resumes
@@ -112,6 +130,7 @@ inbox:
 schedule:
   inbox_watcher: "0 8 * * *"
   chat_memory: "45 22 * * *"      # summarize idle chat sessions, embed anything missed
+  resume_index: "15 22 * * *"     # re-index new or changed resumes (keyword + semantic)
   memory_curator: "0 23 * * *"
   db_backup: "30 3 * * *"
 

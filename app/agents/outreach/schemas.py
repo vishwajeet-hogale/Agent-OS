@@ -23,6 +23,10 @@ class OutreachInput(BaseModel):
         None,
         description="which email template to use if mentioned, e.g. ML or computer vision",
     )
+    resume: str | None = Field(
+        None,
+        description="which of my resumes to attach if mentioned, e.g. Perception, Infra or Apple",
+    )
     email: str | None = Field(
         None, description="the contact's email address", json_schema_extra={"slot": "email"}
     )

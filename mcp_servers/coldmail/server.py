@@ -90,20 +90,27 @@ def send_email(
     body: str,
     attachment_path: str | None = None,
     thread_id: str | None = None,
+    attachment_name: str | None = None,
 ) -> dict:
-    """Send an email through Gmail. Dry run unless DRY_RUN=false."""
+    """Send an email through Gmail. Dry run unless DRY_RUN=false.
+
+    `attachment_name` is the file name the recipient sees (the file itself is not renamed);
+    it must keep the attachment's extension and use only letters, digits, '.', '_' or '-'."""
+    shown_name = gmail_send.safe_attachment_name(attachment_name, attachment_path)
     if dry_run():
         return {
             "dry_run": True,
             "to": to,
             "subject": subject,
             "chars": len(body),
-            "attachment": Path(attachment_path).name if attachment_path else None,
+            "attachment": shown_name or (Path(attachment_path).name if attachment_path else None),
         }
     if attachment_path and not Path(attachment_path).is_file():
         raise ToolError(f"attachment not found: {Path(attachment_path).name}")
     try:
-        sent = gmail_send.send(to, subject, body, attachment_path, thread_id)
+        sent = gmail_send.send(
+            to, subject, body, attachment_path, thread_id, attachment_name=shown_name
+        )
     except gmail_send.GmailSendError as e:
         raise ToolError(f"send failed: {e}") from e
     return {"dry_run": False, **sent}

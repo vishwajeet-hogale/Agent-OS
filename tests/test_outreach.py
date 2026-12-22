@@ -107,8 +107,12 @@ def coldmail(monkeypatch):
         body = f"Dear {contact_fields['first_name']},\n\n{personal_line or ''}\n\n{kind} body"
         return {"subject": f"{kind} subject", "body": body, "attachment_path": "/r/General.pdf"}
 
-    async def send_email(to, subject, body, attachment_path=None, thread_id=None):
-        calls.append({"to": to, "subject": subject, "body": body})
+    async def send_email(
+        to, subject, body, attachment_path=None, thread_id=None, attachment_name=None
+    ):
+        calls.append(
+            {"to": to, "subject": subject, "body": body, "attachment_name": attachment_name}
+        )
         return {"dry_run": False, "message_id": "m1", "thread_id": "th1"}
 
     for name, fn, se in [
@@ -124,8 +128,15 @@ def coldmail(monkeypatch):
     return calls
 
 
-def outreach_graph(gw, pg_engine, *, dry_run: bool):
-    settings = make_settings(outreach={"dry_run": dry_run, "max_sends_per_day": 2})
+def outreach_graph(gw, pg_engine, *, dry_run: bool, resume: dict | None = None):
+    # never my real Resumes folder: resume picking is off unless a test sets it up
+    settings = make_settings(
+        outreach={
+            "dry_run": dry_run,
+            "max_sends_per_day": 2,
+            "resume": resume or {"enabled": False},
+        }
+    )
     gw.settings = settings
     tool_registry.load_local_tools()
     set_tool_deps(ToolDeps(settings, pg_engine, None))
@@ -205,7 +216,7 @@ async def test_dry_run_never_sends_and_keeps_status(fake_llm, gateway_factory, p
     gw = gateway_factory()
     graph = outreach_graph(gw, pg_engine, dry_run=True)
 
-    async def server_side_dry_run(to, subject, body, attachment_path=None, thread_id=None):
+    async def server_side_dry_run(to, subject, body, attachment_path=None, **_):
         coldmail.append({"to": to, "dry": True})
         return {"dry_run": True, "to": to}
 
@@ -617,3 +628,96 @@ def test_revision_note():
     assert "the subject" in revision_note(0, [], True)
     assert "Couldn't find" in revision_note(0, ["foo"], False)
     assert revision_note(0, [], False).startswith("No change made")
+
+
+def resume_folder(tmp_path):
+    for v in ("General", "Perception", "Infra", "Apple", "Tesla"):
+        (tmp_path / f"VishwajeetHogale{v}.pdf").write_bytes(b"%PDF-1.4 test")
+    return {
+        "enabled": True,
+        "folders": [str(tmp_path)],
+        "default": "General",
+        "focus": {"Perception": ["perception", "vision"], "Infra": ["platform", "mlops"]},
+        "sector_focus": {"autonomous_vehicles": "Perception"},
+        "template_for": {"Perception": "computer vision"},
+        "rename": "VishwajeetHogale{company}.pdf",
+    }
+
+
+def test_resume_pick_rules(tmp_path):
+    from app.agents.outreach import resume_pick as rp
+    from app.config import ResumePickSettings
+
+    cfg = ResumePickSettings(**resume_folder(tmp_path))
+    found = rp.variants(tmp_path)
+    assert set(found) == {"General", "Perception", "Infra", "Apple", "Tesla"}
+    assert rp.for_company("Apple Inc.", found, cfg)[0] == "Apple"
+    assert rp.for_company("Tesla, Inc.", found, cfg)[0] == "Tesla"
+    assert rp.for_company("Rivian", found, cfg) is None
+    assert rp.for_company("Infra Corp", found, cfg) is None  # role variants aren't company ones
+    assert rp.by_focus("Senior ML Platform Engineer", found, cfg)[0] == "Infra"
+    assert rp.by_focus("Recruiter", found, cfg) is None
+    assert rp.by_name("use my perception resume", found) == "Perception"
+    assert rp.eligible(found, cfg) == ["General", "Infra", "Perception"]
+    pdf = tmp_path / "x.pdf"
+    assert (
+        rp.attachment_name(cfg.rename, "General Motors", pdf) == "VishwajeetHogaleGeneralMotors.pdf"
+    )
+    assert rp.attachment_name(cfg.rename, "Apple Inc.", pdf) == "VishwajeetHogaleApple.pdf"
+    assert rp.attachment_name(cfg.rename, None, pdf) is None
+    assert rp.attachment_name("VishwajeetHogale.pdf", "Apple", pdf) == "VishwajeetHogale.pdf"
+
+
+def test_safe_attachment_name():
+    from mcp_servers.coldmail.gmail_send import safe_attachment_name
+
+    assert (
+        safe_attachment_name("VishwajeetHogaleRivian.pdf", "/r/a.pdf")
+        == "VishwajeetHogaleRivian.pdf"
+    )
+    assert safe_attachment_name("../../etc/x.pdf", "/r/a.pdf") == "x.pdf"
+    assert safe_attachment_name("x.exe", "/r/a.pdf") is None
+    assert safe_attachment_name("bad name!.pdf", "/r/a.pdf") is None
+
+
+async def test_picks_resume_for_the_person_and_renames_it(
+    fake_llm, gateway_factory, pg_engine, coldmail, tmp_path
+):
+    """Name, email, company, role -> the right resume from my folder, sent as Me<Company>.pdf."""
+    fake_llm.handler = handler
+    gw = gateway_factory()
+    graph = outreach_graph(gw, pg_engine, dry_run=False, resume=resume_folder(tmp_path))
+    inp = {
+        "contact": "Sam Lee",
+        "email": "sam@rivian.com",
+        "company": "Rivian",
+        "title": "Perception Engineer",
+    }
+    _, events = await run(graph, gw, pg_engine, "r1", inp)
+    ev = await first_approval(events)
+    args = ev.payload["tool_args"]
+    assert args["attachment_path"].endswith("VishwajeetHogalePerception.pdf")
+    assert args["attachment_name"] == "VishwajeetHogaleRivian.pdf"
+    assert "title mentions perception" in ev.payload["display"]["resume"]
+    assert ev.payload["display"]["category"] == "Computer Vision & Deep Learning"
+    dec = await Approvals(pg_engine).decide(ev.payload["approval_id"], "approved")
+    out, _ = await run(graph, gw, pg_engine, "r1", resume=dec)
+    assert out.status == "ok" and coldmail[-1]["attachment_name"] == "VishwajeetHogaleRivian.pdf"
+
+    # someone at a company I have a tailored resume for gets that one
+    inp2 = {
+        "contact": "Ann Kim",
+        "email": "ann@apple.com",
+        "company": "Apple",
+        "title": "Recruiter",
+    }
+    _, events = await run(graph, gw, pg_engine, "r2", inp2)
+    ev = await first_approval(events)
+    assert ev.payload["tool_args"]["attachment_path"].endswith("VishwajeetHogaleApple.pdf")
+    assert "made for Apple" in ev.payload["display"]["resume"]
+
+    # I can name the resume myself
+    inp3 = {**inp2, "contact": "Bo Park", "email": "bo@apple.com", "resume": "Infra"}
+    _, events = await run(graph, gw, pg_engine, "r3", inp3)
+    ev = await first_approval(events)
+    assert ev.payload["tool_args"]["attachment_path"].endswith("VishwajeetHogaleInfra.pdf")

@@ -31,7 +31,7 @@ from app.streaming.sinks import JsonlSink
 
 log = logging.getLogger(__name__)
 
-BUILTIN_JOBS = ("db_backup", "chat_memory")
+BUILTIN_JOBS = ("db_backup", "chat_memory", "resume_index")
 
 
 @dataclass
@@ -158,7 +158,31 @@ async def _builtin(app: AppServices, name: str) -> JobOutcome:
         return JobOutcome(name, status, msg)
     if name == "chat_memory":
         return await chat_memory_job(app)
+    if name == "resume_index":
+        return await resume_index_job(app)
     raise KeyError(name)
+
+
+async def resume_index_job(app: AppServices) -> JobOutcome:
+    """Re-index new or changed resumes (local database only; no external action)."""
+    from app.tools.vectors import index_resumes
+
+    reason = await preflight(app)
+    if reason:
+        await record(app, "resume_index", "missed", reason)
+        return JobOutcome("resume_index", "missed", reason)
+    try:
+        out = await index_resumes()
+    except Exception as e:
+        msg = f"resume index failed: {e.__class__.__name__}: {e}"
+        await record(app, "resume_index", "error", msg)
+        return JobOutcome("resume_index", "error", msg)
+    msg = (
+        f"Resumes: {len(out['added'])} new, {len(out['updated'])} changed, "
+        f"{len(out['removed'])} removed, {out['unchanged']} unchanged."
+    )
+    await record(app, "resume_index", "ok", msg)
+    return JobOutcome("resume_index", "ok", msg)
 
 
 async def chat_memory_job(app: AppServices) -> JobOutcome:

@@ -112,6 +112,7 @@ class ResumeDoc(Base):
 
 class ResumeChunk(Base):
     __tablename__ = "resume_chunks"
+    __table_args__ = (Index("ix_resume_chunks_tsv", "tsv", postgresql_using="gin"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     doc_id: Mapped[int] = mapped_column(
@@ -120,6 +121,9 @@ class ResumeChunk(Base):
     chunk_index: Mapped[int] = mapped_column(Integer)
     text: Mapped[str] = mapped_column(Text)
     embedding: Mapped[list[float]] = mapped_column(Vector(EMBED_DIM))
+    tsv: Mapped[str | None] = mapped_column(
+        TSVECTOR, Computed("to_tsvector('english', text)", persisted=True)
+    )
 
 
 class Interview(Base):

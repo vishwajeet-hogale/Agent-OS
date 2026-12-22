@@ -9,6 +9,7 @@ import base64
 import html
 import json
 import os
+import re
 import time
 from email import policy
 from email.message import EmailMessage
@@ -41,7 +42,25 @@ def _plain_to_html(body: str) -> str:
     )
 
 
-def build_message(to: str, subject: str, body: str, attachment_path: str | None) -> EmailMessage:
+def safe_attachment_name(name: str | None, attachment_path: str | None) -> str | None:
+    """A display name for the attachment, or None (keep the file's own name)."""
+    if not name or not attachment_path:
+        return None
+    name = Path(name).name
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,120}", name):
+        return None
+    if Path(name).suffix.lower() != Path(attachment_path).suffix.lower():
+        return None
+    return name
+
+
+def build_message(
+    to: str,
+    subject: str,
+    body: str,
+    attachment_path: str | None,
+    attachment_name: str | None = None,
+) -> EmailMessage:
     msg = EmailMessage(policy=policy.SMTP)
     msg["To"] = to
     msg["Subject"] = str(subject)
@@ -58,7 +77,10 @@ def build_message(to: str, subject: str, body: str, attachment_path: str | None)
         if not p.is_file():
             raise GmailSendError(f"attachment not found: {p}")
         msg.add_attachment(
-            p.read_bytes(), maintype="application", subtype="octet-stream", filename=p.name
+            p.read_bytes(),
+            maintype="application",
+            subtype="octet-stream",
+            filename=safe_attachment_name(attachment_name, str(p)) or p.name,
         )
     return msg
 
@@ -91,12 +113,15 @@ def send(
     attachment_path: str | None = None,
     thread_id: str | None = None,
     token_path: str | None = None,
+    attachment_name: str | None = None,
 ) -> dict:
     path = Path(
         token_path
         or os.environ.get("COLDMAIL_GMAIL_TOKEN_PATH", "./secrets/coldmail_gmail_token.json")
     )
-    raw = base64.urlsafe_b64encode(build_message(to, subject, body, attachment_path).as_bytes())
+    raw = base64.urlsafe_b64encode(
+        build_message(to, subject, body, attachment_path, attachment_name).as_bytes()
+    )
     payload: dict = {"raw": raw.decode()}
     if thread_id:
         payload["threadId"] = thread_id

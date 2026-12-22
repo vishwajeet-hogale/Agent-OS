@@ -24,6 +24,7 @@ def resume_dir(tmp_path, monkeypatch, pg_engine):
     monkeypatch.setattr(vectors, "extract_text", lambda p: p.read_text())
     s = make_settings()
     s.paths.resumes = tmp_path
+    s.outreach.resume.folders = []  # never my real folders
     set_tool_deps(ToolDeps(s, pg_engine, FakeEmbedder()))
     return tmp_path
 
@@ -52,6 +53,30 @@ async def test_index_search_and_incremental_reindex(resume_dir, pg_engine):
     hits = await vectors.search_resumes("object detection and segmentation for autonomous driving")
     assert hits[0]["variant"] == "Perception"
     assert hits[0]["chunks"]
+
+
+async def test_keyword_and_hybrid_search_across_folders(resume_dir, pg_engine, tmp_path_factory):
+    from app.tools.deps import deps
+
+    extra = tmp_path_factory.mktemp("downloaded")
+    (extra / "Me_Apple_VisionVLM.pdf").write_text(
+        "Vision language models, multimodal retrieval, VLM fine-tuning, Swift."
+    )
+    (extra / "Me_Apple_VisionVLM (1).pdf").write_text("browser copy")
+    deps().settings.outreach.resume.folders = [resume_dir, extra]
+    out = await vectors.index_resumes()
+    assert "Me_Apple_VisionVLM" in out["added"] and len(out["folders"]) == 2
+    assert not any("(1)" in v for v in out["added"])  # browser copies skipped
+
+    # keyword side alone finds exact terms a fake embedding can't
+    kw = await vectors.search_resumes("terraform kubernetes", mode="keyword")
+    assert kw[0]["variant"] == "Infra" and kw[0]["keyword"] > 0
+    hy = await vectors.search_resumes("multimodal VLM fine-tuning")
+    assert hy[0]["variant"] == "Me_Apple_VisionVLM" and hy[0]["fused"] > 0
+
+    # indexing one folder on its own does not drop the other folder's resumes
+    alone = await vectors.index_resumes(str(resume_dir))
+    assert alone["removed"] == []
 
 
 def test_chunking_keeps_overlap_and_limits():

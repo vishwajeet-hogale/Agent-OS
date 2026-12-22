@@ -111,10 +111,29 @@ class DBSettings(BaseModel):
     backup_keep: int = 14
 
 
+class ResumePickSettings(BaseModel):
+    """Which resume from paths.resumes goes with a cold email (see outreach/resume_pick.py).
+
+    Variants are named by what follows the common file-name prefix (VishwajeetHogale*Perception*.pdf
+    -> "Perception"). A variant named after the person's company wins; then `focus` (variant ->
+    words in their title); then `sector_focus`; then the closest by meaning; then `default`.
+    Variants not in `focus`/`default` are only used for their company or when I name them.
+    """
+
+    enabled: bool = True
+    folders: list[Path] = Field(default_factory=list)  # default: [paths.resumes]
+    default: str = "General"
+    focus: dict[str, list[str]] = Field(default_factory=dict)
+    sector_focus: dict[str, str] = Field(default_factory=dict)
+    template_for: dict[str, str] = Field(default_factory=dict)  # variant -> template hint
+    rename: str | None = None  # attachment file name, e.g. "Me{company}.pdf"; None keeps it
+
+
 class OutreachSettings(BaseModel):
     dry_run: bool = True
     max_sends_per_day: int = 15
     follow_up_days: list[int] = [5, 10]
+    resume: ResumePickSettings = Field(default_factory=ResumePickSettings)
 
 
 class PathSettings(BaseModel):
