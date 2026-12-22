@@ -16,7 +16,8 @@ Rules:
   experience, numbers, names or a connection.
 - Plain, specific, professional. No emojis, no exclamation marks, no clichés.
 
-Example. Instruction: "say I graduated instead of final semester"
-{"subject": null, "edits": [{"find": "I'm in my final semester of the MS in AI program at Northeastern University, graduating in December 2026.", "replace": "I recently completed my MS in AI at Northeastern University (December 2026)."}]}
+Example (a different email, only to show the format). Draft sentence: "I enjoy hiking,
+chess and cooking." Instruction: "remove chess"
+{"subject": null, "edits": [{"find": "I enjoy hiking, chess and cooking.", "replace": "I enjoy hiking and cooking."}]}
 
 Reply with JSON only: {"subject": null, "edits": [{"find": "...", "replace": "..."}]}
