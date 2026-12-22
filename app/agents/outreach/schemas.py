@@ -15,6 +15,9 @@ class OutreachInput(BaseModel):
     email: str | None = Field(
         None, description="the contact's email address", json_schema_extra={"slot": "email"}
     )
+    scheduled: bool = Field(
+        False, description="started by the scheduler", json_schema_extra={"slot": "none"}
+    )
     resume_file: str | None = Field(
         None,
         description="resume to attach instead of the template's default",

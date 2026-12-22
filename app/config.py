@@ -142,6 +142,13 @@ class OrchestratorSettings(BaseModel):
     max_ask_rounds: int = 3
 
 
+class InboxSettings(BaseModel):
+    lookback_days: int = 3  # how far back the inbox watcher reads
+    max_threads: int = 100
+    max_classify: int = 25  # replies classified per run
+    ooo_delay_days: int = 7  # an out-of-office reply pushes the next follow-up this far
+
+
 class MCPServerSettings(BaseModel):
     """One stdio MCP server. Tools register as `<server>.<tool>`."""
 
@@ -185,6 +192,7 @@ class Settings(BaseSettings):
     embeddings: EmbeddingSettings
     db: DBSettings
     outreach: OutreachSettings = OutreachSettings()
+    inbox: InboxSettings = InboxSettings()
     paths: PathSettings = PathSettings()
     mcp: dict[str, MCPServerSettings | None] = Field(default_factory=dict)
     schedule: dict[str, str] = Field(default_factory=dict)

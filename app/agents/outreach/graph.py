@@ -47,8 +47,14 @@ class State(TypedDict, total=False):
     result: dict
 
 
-def decide_step(outreach: dict | None, now: datetime) -> tuple[str | None, str]:
-    """(step, reason). Pure function of the stored state, so it is easy to test."""
+def decide_step(
+    outreach: dict | None, now: datetime, *, manual: bool = False
+) -> tuple[str | None, str]:
+    """(step, reason). Pure function of the stored state, so it is easy to test.
+
+    `manual` (I asked in chat): a follow-up with no scheduled date is allowed; a scheduled
+    date in the future still wins.
+    """
     status = (outreach or {}).get("status") or "new"
     step = NEXT_STEP.get(status)
     if step is None:
@@ -56,6 +62,8 @@ def decide_step(outreach: dict | None, now: datetime) -> tuple[str | None, str]:
     if step != "reach_out":
         due = (outreach or {}).get("next_follow_up_at")
         if due is None:
+            if manual:
+                return step, ""
             return None, "no follow-up is scheduled"
         due_at = datetime.fromisoformat(due) if isinstance(due, str) else due
         if due_at > now:
@@ -207,12 +215,13 @@ def build_graph(ctx: AgentContext, checkpointer=None):
             try:
                 hits = await tools.call(
                     "gmail.search_threads",
-                    {"query": f"from:{contact['email']}", "max_results": 1},
+                    {"query": f"from:{contact['email']}", "max_results": 5},
                     config=config,
                 )
             except Exception:
                 hits = []
-            if hits:
+            email = contact["email"].lower()
+            if any((h.get("from_email") or "").lower() == email for h in hits):
                 updated = await tools.call(
                     "outreach.update",
                     {
@@ -223,7 +232,8 @@ def build_graph(ctx: AgentContext, checkpointer=None):
                     config=config,
                 )
                 return {"outreach": updated, "skip_reason": "they already replied"}
-        step, reason = decide_step(outreach, datetime.now(UTC))
+        manual = not OutreachInput.model_validate(state["input"]).scheduled
+        step, reason = decide_step(outreach, datetime.now(UTC), manual=manual)
         if step is None:
             return {"skip_reason": reason}
         return {"step": step}
@@ -423,13 +433,24 @@ def build_graph(ctx: AgentContext, checkpointer=None):
             "outreach": updated,
         }
 
-    async def finish(state: State) -> dict:
+    async def finish(state: State, config: RunnableConfig) -> dict:
         if state.get("result"):
             return {}
         if state.get("skip_reason"):
             return done(state, "skipped", state["skip_reason"])
         d = state.get("decision") or {}
         if d.get("decision") == "rejected":
+            if (state.get("step") or "").startswith("follow_up"):
+                # stop asking every morning; I can still ask for this follow-up in chat
+                await tools.call(
+                    "outreach.update",
+                    {
+                        "contact_id": state["contact"]["id"],
+                        "changes": {"next_follow_up_at": None},
+                        "note": f"{state['step']} draft rejected; no automatic follow-ups",
+                    },
+                    config=config,
+                )
             return done(state, "rejected", "you rejected the draft")
         return done(state, "failed", "approval did not include a token")
 

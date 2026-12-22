@@ -103,9 +103,16 @@ mcp:
     read_only: true                # every tool forced to `read`; write-like tools dropped
     redact: { get_thread: [email_text] }
 
+inbox:
+  lookback_days: 3
+  max_threads: 100
+  max_classify: 25
+  ooo_delay_days: 7
+
 schedule:
   inbox_watcher: "0 8 * * *"
   memory_curator: "0 23 * * *"
+  db_backup: "30 3 * * *"
 
 langfuse:
   enabled: true                   # also needs LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY in .env

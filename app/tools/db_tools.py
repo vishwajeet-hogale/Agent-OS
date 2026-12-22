@@ -250,3 +250,23 @@ def next_follow_up(sent_at: datetime, step: str, follow_up_days: list[int]) -> d
         return None
     prev = 0 if idx == 0 else follow_up_days[idx - 1]
     return sent_at + timedelta(days=follow_up_days[idx] - prev)
+
+
+@register_tool(
+    "contacts.by_emails", "Contacts (with outreach state) for a list of email addresses", "read"
+)
+async def contacts_by_emails(emails: list[str]) -> list[dict[str, Any]]:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    wanted = sorted({e.strip().lower() for e in emails if e and "@" in e})
+    if not wanted:
+        return []
+    async with AsyncSession(engine()) as s:
+        rows = (
+            await s.execute(
+                select(Contact, Outreach)
+                .outerjoin(Outreach, Outreach.contact_id == Contact.id)
+                .where(func.lower(Contact.email).in_(wanted))
+            )
+        ).all()
+        return [{"contact": contact_dict(c), "outreach": outreach_dict(o)} for c, o in rows]

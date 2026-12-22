@@ -1,0 +1,16 @@
+name: inbox_watcher
+description: Reads Gmail (read-only) for replies to my cold emails, classifies them, and lists follow-ups that are due
+intents: [check_inbox]
+input_schema: InboxInput
+output_schema: InboxResult
+tools:
+  - gmail.search_threads
+  - gmail.get_thread
+  - contacts.by_emails
+  - outreach.update
+  - outreach.due_follow_ups
+trigger: both
+keywords: [inbox, replies, replied, any responses, check my email, who replied]
+examples:
+  - "did anyone reply to my cold emails?"
+  - "check my inbox for replies"
