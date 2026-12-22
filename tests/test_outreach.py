@@ -721,3 +721,25 @@ async def test_picks_resume_for_the_person_and_renames_it(
     _, events = await run(graph, gw, pg_engine, "r3", inp3)
     ev = await first_approval(events)
     assert ev.payload["tool_args"]["attachment_path"].endswith("VishwajeetHogaleInfra.pdf")
+
+
+def test_old_mail_from_their_address_is_not_a_reply():
+    """Regression: my own second account had older mail 'from' it -> marked replied."""
+    from datetime import UTC, datetime
+
+    from app.agents.outreach.graph import is_reply
+
+    sent = datetime(2026, 12, 22, 23, 43, tzinfo=UTC)
+    old = {
+        "from_email": "me7@gmail.com",
+        "date": "Mon, 21 Dec 2026 10:00:00 +0000",
+        "thread_id": "x",
+    }
+    new = {**old, "date": "Wed, 23 Dec 2026 09:00:00 +0000"}
+    assert not is_reply(old, "me7@gmail.com", sent, "t1")
+    assert is_reply(new, "me7@gmail.com", sent, "t1")
+    assert not is_reply(new, "other@x.com", sent, "t1")
+    mine = {"from_email": "me7@gmail.com", "thread_id": "t1", "message_count": 1, "date": ""}
+    assert not is_reply(mine, "me7@gmail.com", sent, "t1")  # only my email in the thread
+    assert is_reply({**mine, "message_count": 2}, "me7@gmail.com", sent, "t1")
+    assert not is_reply(new, "me7@gmail.com", None, None)  # no send on record: can't tell

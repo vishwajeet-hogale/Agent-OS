@@ -403,16 +403,19 @@ def build_graph(ctx: AgentContext, checkpointer=None):
             and "gmail.search_threads" in REGISTRY
             and "gmail.search_threads" in tools.allowed
         ):
+            since = parse_when(outreach.get("last_sent_at"))
+            query = f"from:{contact['email']}"
+            if since:  # Gmail's after: takes epoch seconds
+                query += f" after:{int(since.timestamp())}"
             try:
                 hits = await tools.call(
-                    "gmail.search_threads",
-                    {"query": f"from:{contact['email']}", "max_results": 5},
-                    config=config,
+                    "gmail.search_threads", {"query": query, "max_results": 10}, config=config
                 )
             except Exception:
                 hits = []
-            email = contact["email"].lower()
-            if any((h.get("from_email") or "").lower() == email for h in hits):
+            if any(
+                is_reply(h, contact["email"], since, outreach.get("gmail_thread_id")) for h in hits
+            ):
                 updated = await tools.call(
                     "outreach.update",
                     {
@@ -916,6 +919,36 @@ def summarize(result: dict) -> str:
     if r.action == "skipped":
         return f"Nothing to send to {who}: {r.reason}."
     return f"Sending to {who} failed: {r.reason}"
+
+
+def parse_when(value: Any) -> datetime | None:
+    """A stored timestamp or an email Date header -> aware datetime (None if unknown)."""
+    from email.utils import parsedate_to_datetime
+
+    if not value:
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=UTC)
+    try:
+        dt = datetime.fromisoformat(str(value))
+    except ValueError:
+        try:
+            dt = parsedate_to_datetime(str(value))
+        except (TypeError, ValueError):
+            return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+
+
+def is_reply(hit: dict, email: str, since: datetime | None, thread_id: str | None) -> bool:
+    """A Gmail thread counts as their reply only if its latest message is from them AND it
+    came after my last send (or is a later message in the thread my email started). Older
+    mail from the same address, e.g. my own second account, is not a reply."""
+    if (hit.get("from_email") or "").lower() != email.lower():
+        return False
+    if thread_id and hit.get("thread_id") == thread_id:
+        return int(hit.get("message_count") or 0) > 1
+    when = parse_when(hit.get("date"))
+    return bool(since and when and when > since)
 
 
 COMMAND_RE = re.compile(
