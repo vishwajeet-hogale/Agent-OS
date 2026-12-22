@@ -10,6 +10,7 @@ import logging
 from typing import Any
 
 from app.config import Secrets, Settings
+from app.observability.redact import langfuse_mask
 
 log = logging.getLogger(__name__)
 
@@ -32,6 +33,7 @@ def init_langfuse(settings: Settings, secrets: Secrets) -> bool:
         secret_key=secrets.langfuse_secret_key.get_secret_value(),
         base_url=secrets.langfuse_base_url,
         environment=secrets.langfuse_tracing_environment,
+        mask=langfuse_mask(settings.langfuse.trace_drafts),
     )
     return True
 
