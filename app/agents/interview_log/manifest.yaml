@@ -1,0 +1,11 @@
+name: interview_log
+description: Saves my interview notes (pasted or from a file) to Postgres and scores them on the rubric
+intents: [add_interview]
+input_schema: InterviewLogInput
+output_schema: InterviewLogResult
+tools: [fs.read_text, pdf.extract, interviews.add, interviews.save_scores]
+trigger: chat
+keywords: [add interview, log interview, interview notes, had an interview, save this interview]
+examples:
+  - "add this interview with Acme, onsite round 2: <notes>"
+  - "log my interview notes from ~/notes/acme-screen.md"

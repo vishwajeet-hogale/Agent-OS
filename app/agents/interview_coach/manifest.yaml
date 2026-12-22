@@ -1,0 +1,11 @@
+name: interview_coach
+description: Reports trends in my interview rubric scores and my top 3 areas to improve, with evidence
+intents: [interview_report]
+input_schema: InterviewReportInput
+output_schema: InterviewReport
+tools: [interviews.list, interviews.save_scores]
+trigger: chat
+keywords: [interview feedback, how are my interviews, areas to improve, interview trends, weak areas]
+examples:
+  - "how have my interviews been going?"
+  - "what should I improve for interviews?"
