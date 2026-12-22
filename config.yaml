@@ -1,0 +1,96 @@
+# agent-os configuration. Secrets never go here; they come from .env.
+# Any value can be overridden with env vars: AGENTOS_<SECTION>__<KEY>, e.g.
+#   AGENTOS_LLM__ACTIVE=sglang
+#   AGENTOS_THINKING__ENABLED=false
+
+llm:
+  # Which runtime profile is live. Switch to `sglang` once the SGLang MLX server is ready.
+  active: ollama
+  profiles:
+    ollama:
+      base_url: http://localhost:11434/v1
+      model: qwen3.5:2b
+      api_key: local
+      # auto = probe once at startup and cache the result in data/cache/
+      thinking_control: auto      # auto | reasoning_effort | chat_template_kwargs | no_think | none
+      structured_output: auto     # auto | json_schema | validate_retry
+    sglang:
+      # Probed 2026-12-22: thinking off works via chat_template_kwargs and reasoning_effort;
+      # reasoning arrives as `reasoning_content`; json_schema grammar failed on the MLX backend.
+      base_url: http://localhost:30000/v1
+      model: mlx-community/Qwen3-0.6B-4bit
+      api_key: local
+      thinking_control: auto
+      structured_output: auto
+  max_concurrency: 1              # 16 GB Mac: one generation at a time; parallel agents queue
+  request_timeout_s: 180
+  retries: 2                      # structured-output validation retries
+  temperature: 0.2
+  classify_temperature: 0.0       # routing, classification, tool calls
+  fallback: none                  # optional hosted model profile name; off by default
+
+thinking:
+  enabled: true                   # master switch; false disables everywhere
+  show_in_ui: true
+  max_thinking_tokens: 1024       # per call; on overflow the call is retried with thinking off
+  per_node:
+    chat: true
+    router: false
+    slot_filling: false
+    tool_calls: false
+    planner: true
+    interview_coach: true
+    memory_curator: true
+
+embeddings:
+  active: ollama
+  profiles:
+    ollama:
+      base_url: http://localhost:11434/v1
+      model: nomic-embed-text
+      dim: 768
+      query_prefix: "search_query: "
+      document_prefix: "search_document: "
+    sglang:
+      # a second SGLang server launched with an embedding model (--is-embedding)
+      base_url: http://localhost:30001/v1
+      model: SET_ME
+      dim: 0
+  index:
+    type: ivfflat                 # pgvector IVF index
+    probes: 4
+
+db:
+  # Used when DATABASE_URL / POSTGRES_* are not set in .env.
+  url: postgresql+psycopg://agent:agent@localhost:5432/agentos
+  backup_dir: ./backups
+  backup_keep: 14
+
+outreach:
+  dry_run: true                   # render and log, never send
+  max_sends_per_day: 15
+  follow_up_days: [5, 10]
+
+paths:
+  resumes: ~/Desktop/JobHunt/Resumes
+  interviews: null                # set when known
+  linkedin_pdfs: null             # set when known
+  skills: ./skills
+  memory_file: ./memory.md
+  allowlist: [./skills, ./memory.md]
+
+mcp:
+  coldmail: { command: "uv run python mcp_servers/coldmail/server.py" }
+  gmail: null                     # set when the read-only Gmail MCP is chosen
+
+schedule:
+  inbox_watcher: "0 8 * * *"
+  memory_curator: "0 23 * * *"
+
+langfuse:
+  enabled: true                   # also needs LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY in .env
+  user_id: me
+  trace_drafts: false             # never send email bodies to traces unless true
+
+logging:
+  dir: ./logs
