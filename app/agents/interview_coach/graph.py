@@ -13,6 +13,7 @@ from app.agents.interview_coach.schemas import InterviewReport, InterviewReportI
 from app.agents.interview_coach.scoring import Advice, label, score_notes, trends, weakest
 from app.llm.structured import StructuredOutputError, structured
 from app.prompts import load_prompt
+from app.skills.loader import skills_block
 
 NAME = "interview_coach"
 NICE = {
@@ -84,7 +85,7 @@ def build_graph(ctx: AgentContext, checkpointer=None):
                     ctx.gateway,
                     Advice,
                     [
-                        SystemMessage(content=load_prompt(__file__, "advice.md")),
+                        SystemMessage(content=advice_prompt(ctx, weak)),
                         HumanMessage(content=listing),
                     ],
                     node="interview_coach",
@@ -114,6 +115,13 @@ def build_graph(ctx: AgentContext, checkpointer=None):
     g.add_edge("load", "report")
     g.add_edge("report", END)
     return g.compile(checkpointer=checkpointer, name=NAME)
+
+
+def advice_prompt(ctx: AgentContext, weak: list[dict]) -> str:
+    base = load_prompt(__file__, "advice.md")
+    areas = " ".join(w["area"].replace("_", " ") for w in weak)
+    block = skills_block(ctx.settings.paths.skills, NAME, f"interview {areas}")
+    return base + ("\n\n" + block if block else "")
 
 
 def summarize(result: dict) -> str:

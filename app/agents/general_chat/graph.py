@@ -11,6 +11,8 @@ from langgraph.graph import END, START, StateGraph
 from app.agents.context import AgentContext
 from app.agents.general_chat.schemas import GeneralChatInput, GeneralChatResult
 from app.prompts import load_prompt
+from app.skills.loader import catalog, discover, skills_block
+from app.tools.memory import read_memory
 
 NAME = "general_chat"
 NODE = "chat"  # thinking.per_node key
@@ -32,7 +34,11 @@ def build_graph(ctx: AgentContext, checkpointer=None):
             else AIMessage(content=m["content"])
             for m in inp.history[-10:]
         ]
-        msgs = [SystemMessage(content=system), *history, HumanMessage(content=inp.message)]
+        msgs = [
+            SystemMessage(content=system_prompt(ctx, system, inp.message)),
+            *history,
+            HumanMessage(content=inp.message),
+        ]
         res = await ctx.gateway.ainvoke(msgs, node=NODE, config=config, thinking=ctx.thinking(NODE))
         return {"result": GeneralChatResult(answer=res.content).model_dump()}
 
@@ -41,6 +47,20 @@ def build_graph(ctx: AgentContext, checkpointer=None):
     g.add_edge(START, NODE)
     g.add_edge(NODE, END)
     return g.compile(checkpointer=checkpointer, name=NAME)
+
+
+def system_prompt(ctx: AgentContext, base: str, request: str) -> str:
+    """Base prompt + memory.md + the skills catalog and any skill relevant to this request."""
+    parts = [base]
+    memory = read_memory(ctx.settings.paths.memory_file).strip()
+    if memory:
+        parts.append(f"# What you know about me (memory.md)\n{memory[:4000]}")
+    skills = discover(ctx.settings.paths.skills)
+    if cat := catalog(skills, NAME):
+        parts.append(f"# Skills available\n{cat}")
+    if block := skills_block(ctx.settings.paths.skills, NAME, request):
+        parts.append(block)
+    return "\n\n".join(parts)
 
 
 def summarize(result: GeneralChatResult) -> str:

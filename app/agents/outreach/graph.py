@@ -24,6 +24,7 @@ from app.llm.structured import StructuredOutputError, structured
 from app.observability.redact import Sealed, without_tracing
 from app.prompts import load_prompt
 from app.registry.tools import REGISTRY, ToolRejected
+from app.skills.loader import skills_block
 from app.tools.db_tools import next_follow_up
 
 NAME = "outreach"
@@ -310,8 +311,11 @@ def build_graph(ctx: AgentContext, checkpointer=None):
     async def personal_line(profile: dict, config: RunnableConfig) -> str | None:
         facts = "\n".join(f"- {f}" for f in profile.get("facts", [])[:3])
         who = ", ".join(x for x in (profile.get("title"), profile.get("company")) if x)
+        system = load_prompt(__file__, "personal_line.md")
+        if block := skills_block(settings.paths.skills, NAME, f"personal line {who}"):
+            system += "\n\n" + block
         msgs = [
-            SystemMessage(content=load_prompt(__file__, "personal_line.md")),
+            SystemMessage(content=system),
             HumanMessage(content=f"Person: {who}\nFacts:\n{facts}"),
         ]
         cfg = config if settings.langfuse.trace_drafts else without_tracing(config)
