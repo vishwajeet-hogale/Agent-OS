@@ -1,0 +1,16 @@
+{"text": "Thanks for reaching out! I'd be happy to chat. Are you free Thursday afternoon?", "expected": "interested"}
+{"text": "Hi, I've forwarded your resume to our recruiting lead, Sam, who will be in touch.", "expected": "interested"}
+{"text": "Appreciate the note. Can you send over a few times that work for a 20-minute call next week?", "expected": "interested"}
+{"text": "Interesting background. Which team were you thinking of? Send me the job ID and I'll refer you.", "expected": "interested"}
+{"text": "Thanks for your interest. Unfortunately we are not hiring for ML roles at the moment.", "expected": "rejection"}
+{"text": "We've decided to move forward with other candidates whose experience more closely matches our needs.", "expected": "rejection"}
+{"text": "Please remove me from your mailing list.", "expected": "rejection"}
+{"text": "I don't think there's a fit right now, but best of luck in your search.", "expected": "rejection"}
+{"text": "I am out of the office until January 6 with limited access to email. For urgent matters contact hr@example.com.", "expected": "out_of_office"}
+{"text": "Automatic reply: I'm on parental leave and will respond when I return in March.", "expected": "out_of_office"}
+{"text": "Thanks for your email. I'm travelling this week and will reply when I'm back on Monday.", "expected": "out_of_office"}
+{"text": "Delivery Status Notification (Failure): the email account that you tried to reach does not exist.", "expected": "other"}
+{"text": "Can you tell me how you got my email address?", "expected": "other"}
+{"text": "Here's the agenda for tomorrow's team offsite.", "expected": "other"}
+{"text": "Hey! Long time no see. How's grad school going?", "expected": "other"}
+{"text": "We're not hiring now, but please reach out again in Q2 when headcount opens. Happy to talk then.", "expected": "rejection"}

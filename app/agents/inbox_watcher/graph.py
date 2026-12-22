@@ -34,6 +34,21 @@ class State(TypedDict, total=False):
     result: dict
 
 
+async def classify_reply(ctx: AgentContext, text: str, config: RunnableConfig | None) -> ReplyClass:
+    """Label one reply (also used by `agent-os eval inbox_classify`)."""
+    return await structured(
+        ctx.gateway,
+        ReplyClass,
+        [
+            SystemMessage(content=load_prompt(__file__, "classify.md")),
+            HumanMessage(content=text or "(empty)"),
+        ],
+        node="inbox_classify",
+        config=config,
+        thinking=ctx.thinking("inbox_classify"),
+    )
+
+
 def build_graph(ctx: AgentContext, checkpointer=None):
     tools = ctx.tools
     assert tools is not None
@@ -75,7 +90,6 @@ def build_graph(ctx: AgentContext, checkpointer=None):
 
     async def classify(state: State, config: RunnableConfig) -> dict:
         replies, notes = [], list(state.get("notes") or [])
-        system = load_prompt(__file__, "classify.md")
         # received email text stays out of traces unless I opt in to tracing drafts
         llm_config = config if ctx.settings.langfuse.trace_drafts else without_tracing(config)
         for m in state.get("matches") or []:
@@ -84,14 +98,7 @@ def build_graph(ctx: AgentContext, checkpointer=None):
             theirs = [x for x in th["messages"] if x["from_email"] == c["email"].lower()]
             text = (theirs[-1] if theirs else th["messages"][-1])["email_text"][:2000]
             try:
-                out = await structured(
-                    ctx.gateway,
-                    ReplyClass,
-                    [SystemMessage(content=system), HumanMessage(content=text or "(empty)")],
-                    node="inbox_classify",
-                    config=llm_config,
-                    thinking=ctx.thinking("inbox_classify"),
-                )
+                out = await classify_reply(ctx, text, llm_config)
             except StructuredOutputError as e:
                 notes.append(f"could not classify the reply from {c['name']} ({e.last_error})")
                 continue

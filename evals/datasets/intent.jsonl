@@ -1,0 +1,20 @@
+{"text": "which resume should I use for this JD: ~/Downloads/jd.pdf", "expected": ["match_resume"]}
+{"text": "pick my best resume for a perception engineer role at a self-driving startup, here is the posting: we need PyTorch, sensor fusion and tracking experience for our autonomy stack", "expected": ["match_resume"]}
+{"text": "reach out to this person: ~/Downloads/Profile.pdf", "expected": ["cold_email"]}
+{"text": "cold email the recruiter in ~/Downloads/jane.pdf, her email is jane@acme.com", "expected": ["cold_email"]}
+{"text": "follow up with Ada Lovelace", "expected": ["cold_email"]}
+{"text": "did anyone reply to my cold emails?", "expected": ["check_inbox"]}
+{"text": "check my inbox for replies from recruiters", "expected": ["check_inbox"]}
+{"text": "add this interview with Acme, phone screen: I solved two-sum but needed a hint on the hash map", "expected": ["add_interview"]}
+{"text": "log my interview notes from ~/notes/acme-onsite.md", "expected": ["add_interview"]}
+{"text": "how have my interviews been going?", "expected": ["interview_report"]}
+{"text": "what should I improve before my next onsite?", "expected": ["interview_report"]}
+{"text": "update your memory from today", "expected": ["curate_memory"]}
+{"text": "hi, how are you?", "expected": ["general_chat"]}
+{"text": "explain the difference between precision and recall", "expected": ["general_chat"]}
+{"text": "write a haiku about Boston winters", "expected": ["general_chat"]}
+{"text": "what is LangGraph?", "expected": ["general_chat"]}
+{"text": "pick my best resume for this JD ~/Downloads/jd.pdf and then email the hiring manager in ~/Downloads/hm.pdf", "expected": ["match_resume", "cold_email"]}
+{"text": "summarize the trends in my interview scores and list my weakest areas", "expected": ["interview_report"]}
+{"text": "send a follow up to the people who haven't replied yet", "expected": ["cold_email"]}
+{"text": "any responses in Gmail to my outreach?", "expected": ["check_inbox"]}
