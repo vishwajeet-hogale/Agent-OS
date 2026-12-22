@@ -9,8 +9,22 @@ def test_repo_config_loads():
     s = Settings()  # config.yaml
     assert s.llm.active in s.llm.profiles
     assert {"ollama", "sglang"} <= set(s.llm.profiles)
-    assert s.outreach.dry_run is True
     assert s.embeddings.index.type == "ivfflat"
+
+
+def test_committed_config_ships_dry_run():
+    """The config in git sends nothing; turning dry run off is a local, deliberate edit."""
+    import subprocess
+
+    import yaml
+
+    try:
+        committed = subprocess.run(
+            ["git", "show", "HEAD:config.yaml"], capture_output=True, text=True, check=True
+        ).stdout
+    except (OSError, subprocess.CalledProcessError):
+        pytest.skip("not a git checkout")
+    assert yaml.safe_load(committed)["outreach"]["dry_run"] is True
 
 
 def test_env_override_switches_runtime(monkeypatch):

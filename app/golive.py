@@ -41,6 +41,35 @@ def _token_scopes(path: Path) -> tuple[list[str] | None, str]:
     return list(scopes), perm
 
 
+async def refresh_error(path: Path) -> str | None:
+    """Ask Google for an access token with the stored refresh token. None = it works; else
+    Google's error code (e.g. invalid_grant = expired or revoked). Nothing secret is returned."""
+    import httpx
+
+    try:
+        tok = json.loads(path.read_text())
+        async with httpx.AsyncClient(timeout=15) as client:
+            r = await client.post(
+                tok["token_uri"],
+                data={
+                    "client_id": tok["client_id"],
+                    "client_secret": tok["client_secret"],
+                    "refresh_token": tok["refresh_token"],
+                    "grant_type": "refresh_token",
+                },
+            )
+    except (OSError, ValueError, KeyError) as e:
+        return e.__class__.__name__
+    except httpx.HTTPError as e:
+        return f"network: {e.__class__.__name__}"
+    if r.status_code == 200:
+        return None
+    try:
+        return str(r.json().get("error") or f"HTTP {r.status_code}")
+    except ValueError:
+        return f"HTTP {r.status_code}"
+
+
 def _abs(p: str | None, default: str) -> Path:
     path = Path(p or default).expanduser()
     return path if path.is_absolute() else ROOT / path
@@ -117,13 +146,11 @@ async def run_checks(app: AppServices) -> list[Check]:
     send_tok = _abs(env.get("COLDMAIL_GMAIL_TOKEN_PATH"), "./secrets/coldmail_gmail_token.json")
     scopes, note = _token_scopes(send_tok)
     gmail_scopes = {x for x in scopes or [] if "gmail" in x or "mail.google" in x}
-    out.append(
-        Check(
-            "send token",
-            gmail_scopes == {SEND} and not note,
-            f"scopes {sorted(gmail_scopes) or note}{note if scopes else ''}",
-        )
-    )
+    send_ok = gmail_scopes == {SEND} and not note
+    detail = f"scopes {sorted(gmail_scopes) or note}{note if scopes else ''}"
+    if send_ok and (err := await refresh_error(send_tok)):
+        send_ok, detail = False, f"Google refused the refresh ({err}): agent-os gmail auth --send"
+    out.append(Check("send token", send_ok, detail))
     out.append(
         Check(
             "dry-run rehearsal",
@@ -138,11 +165,15 @@ async def run_checks(app: AppServices) -> list[Check]:
     ro_tok = _abs(app.secrets.gmail_token_path, "./secrets/gmail_token.json")
     scopes, note = _token_scopes(ro_tok)
     ro = {x for x in scopes or [] if "gmail" in x or "mail.google" in x}
+    ro_ok = ro == {READONLY} and not note
+    ro_err = await refresh_error(ro_tok) if ro_ok else None
     out.append(
         Check(
             "gmail read-only",
-            ro == {READONLY} and not note,
-            f"scopes {sorted(ro)}{note}"
+            ro_ok and not ro_err,
+            f"Google refused the refresh ({ro_err}): agent-os gmail auth"
+            if ro_err
+            else f"scopes {sorted(ro)}{note}"
             if scopes is not None
             else f"{note}: agent-os gmail auth (inbox watcher needs it)",
             required=False,

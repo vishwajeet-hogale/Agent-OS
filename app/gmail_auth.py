@@ -1,7 +1,9 @@
-"""One-time Gmail sign-in for the read-only Gmail MCP server (OAuth loopback flow with PKCE).
+"""One-time Gmail sign-in (OAuth loopback flow with PKCE), one scope per token.
 
-Asks only for gmail.readonly. The refresh token is written to GMAIL_TOKEN_PATH (chmod 600),
-in the same "authorized user" shape the cold mail app uses.
+`gmail.readonly` for the read-only Gmail MCP server (GMAIL_TOKEN_PATH), or `gmail.send` for
+the coldmail server (COLDMAIL_GMAIL_TOKEN_PATH). Each token is asked for exactly one Gmail
+scope and refused if Google grants anything else. Written chmod 600, in the "authorized user"
+shape the cold mail app uses.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 import httpx
 
 READONLY = "https://www.googleapis.com/auth/gmail.readonly"
+SEND = "https://www.googleapis.com/auth/gmail.send"
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 
@@ -34,7 +37,15 @@ def _pkce() -> tuple[str, str]:
     return verifier, challenge.decode()
 
 
-def authorize(client_id: str, client_secret: str, token_path: Path, timeout_s: int = 300) -> Path:
+def authorize(
+    client_id: str,
+    client_secret: str,
+    token_path: Path,
+    timeout_s: int = 300,
+    scope: str = READONLY,
+) -> Path:
+    if scope not in (READONLY, SEND):
+        raise AuthError(f"unsupported scope {scope}")
     verifier, challenge = _pkce()
     state = pysecrets.token_urlsafe(16)
     result: dict[str, str] = {}
@@ -50,9 +61,7 @@ def authorize(client_id: str, client_secret: str, token_path: Path, timeout_s: i
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
             self.end_headers()
-            self.wfile.write(
-                b"<p>agent-os: Gmail read-only access granted. You can close this tab.</p>"
-            )
+            self.wfile.write(b"<p>agent-os: Gmail access granted. You can close this tab.</p>")
 
         def log_message(self, *args):  # keep the terminal clean
             pass
@@ -67,7 +76,7 @@ def authorize(client_id: str, client_secret: str, token_path: Path, timeout_s: i
                 "client_id": client_id,
                 "redirect_uri": redirect,
                 "response_type": "code",
-                "scope": READONLY,
+                "scope": scope,
                 "access_type": "offline",
                 "prompt": "consent",
                 "state": state,
@@ -103,7 +112,7 @@ def authorize(client_id: str, client_secret: str, token_path: Path, timeout_s: i
         raise AuthError(f"token exchange failed: HTTP {r.status_code}")
     data = r.json()
     scopes = data.get("scope", "").split()
-    if set(s for s in scopes if "gmail" in s or "mail.google" in s) != {READONLY}:
+    if set(s for s in scopes if "gmail" in s or "mail.google" in s) != {scope}:
         raise AuthError(f"unexpected scopes granted: {scopes}")
     if "refresh_token" not in data:
         raise AuthError(
@@ -116,9 +125,18 @@ def authorize(client_id: str, client_secret: str, token_path: Path, timeout_s: i
         "client_id": client_id,
         "client_secret": client_secret,
         "refresh_token": data["refresh_token"],
-        "scopes": [READONLY],
+        "scopes": [scope],
     }
     fd = os.open(token_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as fh:
         json.dump(payload, fh)
     return token_path
+
+
+def client_from_token(token_path: Path) -> tuple[str, str] | None:
+    """The OAuth client an existing token was issued to (so a renewal reuses it)."""
+    try:
+        tok = json.loads(token_path.read_text())
+        return tok["client_id"], tok["client_secret"]
+    except (OSError, ValueError, KeyError):
+        return None

@@ -845,28 +845,56 @@ def golive() -> None:
 
 
 @gmail_app.command("auth")
-def gmail_auth() -> None:
-    """Sign in once in the browser; stores a gmail.readonly refresh token at GMAIL_TOKEN_PATH."""
-    from app.gmail_auth import AuthError, authorize
+def gmail_auth(
+    send: bool = typer.Option(
+        False,
+        "--send",
+        help="Renew the gmail.send token used by the coldmail server (COLDMAIL_GMAIL_TOKEN_PATH)",
+    ),
+) -> None:
+    """Sign in once in the browser; stores a refresh token with exactly one Gmail scope.
+
+    Default: gmail.readonly at GMAIL_TOKEN_PATH. --send: gmail.send at COLDMAIL_GMAIL_TOKEN_PATH,
+    reusing the OAuth client of the existing send token (the cold mail app's) if there is one.
+    """
+    import os
+
+    from app.gmail_auth import READONLY, SEND, AuthError, authorize, client_from_token
 
     secrets = get_secrets()
-    if not (secrets.google_oauth_client_id and secrets.google_oauth_client_secret):
-        console.print("[red]Set GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET in .env[/]")
-        raise typer.Exit(1)
-    path = Path(secrets.gmail_token_path or "./secrets/gmail_token.json").expanduser()
+    if send:
+        from dotenv import dotenv_values  # same lookup the coldmail server's env uses
+
+        env = {**dotenv_values(ROOT / ".env"), **os.environ}
+        raw = env.get("COLDMAIL_GMAIL_TOKEN_PATH") or "./secrets/coldmail_gmail_token.json"
+    else:
+        raw = secrets.gmail_token_path or "./secrets/gmail_token.json"
+    path = Path(raw).expanduser()
     path = path if path.is_absolute() else ROOT / path
-    try:
-        out = authorize(
+    client = client_from_token(path) if send else None
+    if client is None:
+        if not (secrets.google_oauth_client_id and secrets.google_oauth_client_secret):
+            console.print(
+                "[red]Set GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET in .env[/]"
+            )
+            raise typer.Exit(1)
+        client = (
             secrets.google_oauth_client_id,
             secrets.google_oauth_client_secret.get_secret_value(),
-            path,
         )
+    if send:
+        console.print(
+            "[bold]Signing in for gmail.send[/] (send only; no read access). Use the Gmail "
+            "account your cold emails come from."
+        )
+    try:
+        out = authorize(*client, path, scope=SEND if send else READONLY)
     except AuthError as e:
         console.print(f"[red]Gmail sign-in failed:[/] {e}")
         raise typer.Exit(1) from e
-    console.print(
-        f"[green]Gmail read-only token saved:[/] {out.relative_to(ROOT) if out.is_relative_to(ROOT) else out}"
-    )
+    shown = out.relative_to(ROOT) if out.is_relative_to(ROOT) else out
+    kind = "send-only" if send else "read-only"
+    console.print(f"[green]Gmail {kind} token saved:[/] {shown}")
 
 
 def _size(p: Path) -> str:

@@ -148,7 +148,11 @@ Folders (set in `config.yaml` → `paths`):
 ### 9. Sending (only when you go live)
 
 Sending uses a separate token with only `gmail.send`, read by the coldmail MCP server. Copy
-it from your cold mail app to `COLDMAIL_GMAIL_TOKEN_PATH` and `chmod 600` it. Then follow
+it from your cold mail app to `COLDMAIL_GMAIL_TOKEN_PATH` and `chmod 600` it, or create/renew it
+with `uv run agent-os gmail auth --send` (reuses that token's OAuth client, else the one in
+`.env`). If sending fails with `token refresh failed` / `invalid_grant`, the refresh token has
+expired or been revoked: run `gmail auth --send` again. Google expires refresh tokens after
+7 days while the OAuth consent screen is in **Testing**; set it to **In production** to stop that. Then follow
 [GO_LIVE.md](GO_LIVE.md): do one dry-run rehearsal, run `uv run agent-os golive`, and only then
 set `outreach.dry_run: false`.
 
