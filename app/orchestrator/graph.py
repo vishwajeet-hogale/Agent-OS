@@ -25,7 +25,16 @@ def agent_context(
     spec = registry.get(name)
     allowlist = list(settings.paths.allowlist)
     tools = ToolBox(name, spec.manifest.tools, allowlist=allowlist, guard=guard)
-    return AgentContext(settings, gateway, tools, name, dict(spec.manifest.thinking_node_overrides))
+    from app.registry.capabilities import capabilities_text
+
+    return AgentContext(
+        settings,
+        gateway,
+        tools,
+        name,
+        dict(spec.manifest.thinking_node_overrides),
+        capabilities=capabilities_text(registry),
+    )
 
 
 def build_orchestrator(

@@ -320,3 +320,39 @@ async def test_chat_turn_pauses_for_approval_and_resumes(
     out, _ = await turn(resume=dec)
     assert out.status == "ok" and "Sent the first email to Ada Lovelace" in out.final
     assert len(coldmail) == 1
+
+
+async def test_change_by_talking_then_approve(fake_llm, gateway_factory, pg_engine, coldmail):
+    """[c]hange: I tell the agent what to change, it rewrites, the card comes back, I approve."""
+
+    def llm(body):
+        system = body["messages"][0]["content"]
+        if system.startswith("You revise a cold email"):
+            assert "mention my Bosch evaluation work" in body["messages"][-1]["content"]
+            return stream_reply(
+                json.dumps({"subject": "ML evaluation engineer", "body": "Short and specific."})
+            )
+        return handler(body)
+
+    fake_llm.handler = llm
+    gw = gateway_factory()
+    graph = outreach_graph(gw, pg_engine, dry_run=False)
+    approvals = Approvals(pg_engine)
+    _, events = await run(graph, gw, pg_engine, "v1", {"profile": PROFILE})
+    ev = await first_approval(events)
+    assert ev.payload["revisable"] is True
+    dec = await approvals.decide(
+        ev.payload["approval_id"], "revised", instruction="mention my Bosch evaluation work"
+    )
+    assert dec["token"] is None  # asking for a change never authorizes a send
+    out, events = await run(graph, gw, pg_engine, "v1", resume=dec)
+    assert out.status == "interrupted" and not coldmail
+    ev2 = await first_approval(events)
+    assert ev2.payload["approval_id"] != ev.payload["approval_id"]
+    assert ev2.payload["tool_args"]["body"] == "Short and specific."
+    assert ev2.payload["tool_args"]["subject"] == "ML evaluation engineer"
+    old = await approvals.get(ev.payload["approval_id"])
+    assert old.status == "revised"
+    dec2 = await approvals.decide(ev2.payload["approval_id"], "approved")
+    out, _ = await run(graph, gw, pg_engine, "v1", resume=dec2)
+    assert out.status == "ok" and coldmail[-1]["body"] == "Short and specific."

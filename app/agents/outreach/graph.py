@@ -16,6 +16,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
+from pydantic import BaseModel
 
 from app.agents.context import AgentContext
 from app.agents.outreach.schemas import OutreachInput, OutreachResult, ParsedProfile
@@ -32,6 +33,14 @@ EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 LINKEDIN_RE = re.compile(r"(?:https?://)?(?:www\.)?linkedin\.com/in/[A-Za-z0-9_-]+", re.I)
 SEND_TOOL = "coldmail.send_email"
 # outreach status -> the next step, if any
+MAX_REVISIONS = 8
+
+
+class Revision(BaseModel):
+    subject: str
+    body: str
+
+
 NEXT_STEP = {"new": "reach_out", "sent": "follow_up_1", "follow_up_1": "follow_up_2"}
 STEP_STATUS = {"reach_out": "sent", "follow_up_1": "follow_up_1", "follow_up_2": "follow_up_2"}
 
@@ -45,6 +54,7 @@ class State(TypedDict, total=False):
     skip_reason: str
     draft: dict
     decision: dict
+    revisions: int
     result: dict
 
 
@@ -70,6 +80,16 @@ def decide_step(
         if due_at > now:
             return None, f"next follow-up is not due until {due_at.date().isoformat()}"
     return step, ""
+
+
+def resolve_profile_path(profile: str, folder: Path | None) -> Path:
+    """A bare file name (jane-doe.pdf) is looked up in paths.linkedin_pdfs, then as given."""
+    p = Path(profile.strip()).expanduser()
+    if not p.is_absolute() and folder is not None:
+        for cand in (folder / p, folder / p.name):
+            if cand.is_file():
+                return cand
+    return p
 
 
 def looks_like_path(s: str) -> bool:
@@ -150,7 +170,7 @@ def build_graph(ctx: AgentContext, checkpointer=None):
     async def from_profile(profile: str, inp: OutreachInput, config: RunnableConfig) -> dict:
         source_pdf = None
         if looks_like_path(profile):
-            path = str(Path(profile).expanduser())
+            path = str(resolve_profile_path(profile, settings.paths.linkedin_pdfs))
             name = "pdf.extract" if path.lower().endswith(".pdf") else "fs.read_text"
             text = await tools.call(name, {"path": path}, config=config)
             source_pdf = path
@@ -401,21 +421,53 @@ def build_graph(ctx: AgentContext, checkpointer=None):
                     "past_chats": d.get("chat_notes") or [],
                 },
                 note="DRY RUN: nothing will be sent" if settings.outreach.dry_run else None,
+                revisable=state.get("revisions", 0) < MAX_REVISIONS,
             )
         )
         if not isinstance(decision, dict):
             decision = {"decision": "rejected"}
         return {
             "decision": {
-                k: decision.get(k) for k in ("decision", "token", "tool_args", "approval_id")
+                k: decision.get(k)
+                for k in ("decision", "token", "tool_args", "approval_id", "instruction")
             }
         }
 
     def after_approve(state: State) -> str:
         d = state.get("decision") or {}
+        if d.get("decision") == "revised" and d.get("instruction"):
+            return "revise"
         return (
             "send" if d.get("decision") in ("approved", "edited") and d.get("token") else "finish"
         )
+
+    async def revise(state: State, config: RunnableConfig) -> dict:
+        """Rewrite the draft as I asked, then show me the approval card again."""
+        d, profile = dict(state["draft"]), state.get("profile") or {}
+        instruction = (state.get("decision") or {}).get("instruction") or ""
+        facts = "\n".join(f"- {f}" for f in profile.get("facts", [])[:5]) or "(none)"
+        system = load_prompt(__file__, "revise.md")
+        if block := skills_block(settings.paths.skills, NAME, f"revise email {instruction}"):
+            system += "\n\n" + block
+        msgs = [
+            SystemMessage(content=system),
+            HumanMessage(
+                content=(
+                    f"Profile facts about the recipient:\n{facts}\n\n"
+                    f"Current subject: {d['subject']}\n\nCurrent body:\n{d['body']}\n\n"
+                    f"My instruction: {instruction}"
+                )
+            ),
+        ]
+        cfg = config if settings.langfuse.trace_drafts else without_tracing(config)
+        try:
+            out = await structured(
+                ctx.gateway, Revision, msgs, node="outreach_revise", config=cfg, thinking=False
+            )
+            d["subject"], d["body"] = out.subject.strip() or d["subject"], out.body.strip()
+        except StructuredOutputError:
+            pass  # keep the draft; the card comes back unchanged and I can edit it myself
+        return {"draft": d, "revisions": state.get("revisions", 0) + 1, "decision": {}}
 
     async def send(state: State, config: RunnableConfig) -> dict:
         contact, step = state["contact"], state["step"]
@@ -507,6 +559,7 @@ def build_graph(ctx: AgentContext, checkpointer=None):
         ("ensure_email", ensure_email),
         ("draft", draft),
         ("approve", approve),
+        ("revise", revise),
         ("send", send),
         ("finish", finish),
     ]:
@@ -516,7 +569,8 @@ def build_graph(ctx: AgentContext, checkpointer=None):
     g.add_conditional_edges("decide", after_decide, ["finish", "ensure_email"])
     g.add_conditional_edges("ensure_email", after_email, ["finish", "draft"])
     g.add_edge("draft", "approve")
-    g.add_conditional_edges("approve", after_approve, ["send", "finish"])
+    g.add_conditional_edges("approve", after_approve, ["send", "revise", "finish"])
+    g.add_edge("revise", "approve")
     g.add_edge("send", "finish")
     g.add_edge("finish", END)
     return g.compile(checkpointer=checkpointer, name=NAME)

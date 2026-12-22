@@ -242,6 +242,8 @@ def render_approval(console: Console, event_payload: dict, agent: str) -> None:
         if note:
             parts += [Text(""), Text(note, style="yellow")]
         console.print(Panel(Group(*parts), title=f"{agent}: approve this email?", style="cyan"))
+    elif kind == "db_write":
+        console.print(db_write_panel(event_payload, agent))
     elif kind == "memory_diff":
         console.print(
             Panel(
@@ -254,17 +256,58 @@ def render_approval(console: Console, event_payload: dict, agent: str) -> None:
         console.print(Panel(json.dumps(event_payload, indent=1, default=str), title=kind))
 
 
-def ask_approval(console: Console) -> str:
-    """Returns approve | edit | reject | later."""
+def db_write_panel(payload: dict, agent: str) -> Panel:
+    """SQL, what it does, how many rows change and a sample of them (from the rolled-back
+    preview)."""
+    from rich.table import Table
+
+    args = payload.get("tool_args") or {}
+    info = payload.get("display") or {}
+    parts: list[RenderableType] = []
+    if info.get("explanation"):
+        parts.append(Text(str(info["explanation"]), style="bold"))
+    parts += [Text(""), Text(str(args.get("sql", "")), style="cyan"), Text("")]
+    n = info.get("affected")
+    style = "bold red" if info.get("all_rows") or (isinstance(n, int) and n > 20) else "bold"
+    line = f"Would change {n} row(s)"
+    if info.get("all_rows"):
+        line += ": no WHERE clause, this touches every row"
+    parts.append(Text(line, style=style))
+    sample = info.get("sample") or []
+    if sample:
+        cols = list(sample[0])[:8]
+        table = Table(show_header=True, header_style="dim", box=None, pad_edge=False)
+        for c in cols:
+            table.add_column(c, overflow="ellipsis", max_width=28)
+        for row in sample:
+            table.add_row(*["" if row.get(c) is None else str(row.get(c))[:60] for c in cols])
+        parts += [Text(""), Text("after the change (preview):", style="dim"), table]
+    parts += [
+        Text(""),
+        Text("Edit changes the SQL; it is previewed again before it runs.", style="dim"),
+    ]
+    return Panel(Group(*parts), title=f"{agent}: approve this database change?", style="cyan")
+
+
+def ask_approval(console: Console, revisable: bool = False) -> str:
+    """Returns approve | change | edit | reject | later (change only when the agent can revise)."""
     choices = {"a": "approve", "e": "edit", "r": "reject", "l": "later"}
+    prompt = "[a]pprove / [e]dit / [r]eject / [l]ater ›"
+    if revisable:
+        choices["c"] = "change"
+        prompt = "[a]pprove / [c]hange (tell the agent) / [e]dit / [r]eject / [l]ater ›"
     while True:
-        ans = (
-            console.input("[bold cyan][a]pprove / [e]dit / [r]eject / [l]ater ›[/] ")
-            .strip()
-            .lower()
-        )
+        ans = console.input(f"[bold cyan]{prompt}[/] ").strip().lower()
         if ans[:1] in choices:
             return choices[ans[:1]]
+
+
+def ask_instruction(console: Console) -> str:
+    """What should the agent change? (empty = back to the choices)"""
+    return console.input(
+        "[bold cyan]What should change?[/] [dim](e.g. shorter, mention my Bosch eval work, "
+        "warmer subject)[/] › "
+    ).strip()
 
 
 def edit_in_editor(text: str, suffix: str = ".txt") -> str:

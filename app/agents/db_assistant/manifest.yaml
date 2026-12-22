@@ -1,0 +1,14 @@
+name: db_assistant
+description: Answers questions about my stored data (contacts, outreach statuses, interviews, runs, chat memory) with read-only SQL, and changes or deletes data only after I approve the exact SQL
+intents: [query_db]
+input_schema: DbAssistantInput
+output_schema: DbAssistantResult
+tools: [db.schema, db.query, db.preview, db.execute]
+trigger: chat
+keywords: [database, in the db, sql, how many contacts, how many interviews, mark as, set status, delete contact, delete interview, change the email, update the title]
+examples:
+  - "how many contacts have I followed up with this month?"
+  - "average overall interview score per company"
+  - "mark Jane Doe at Acme as replied"
+  - "delete the interview with id 7"
+  - "change Bo Chen's email to bo@newco.com"

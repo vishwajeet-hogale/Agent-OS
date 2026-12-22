@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import TypedDict
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
@@ -78,6 +79,11 @@ async def recall(ctx: AgentContext, message: str, config: RunnableConfig) -> str
 def system_prompt(ctx: AgentContext, base: str, request: str, recalled: str = "") -> str:
     """Base prompt + memory.md + past chats + skills catalog and any skill relevant here."""
     parts = [base]
+    if ctx.capabilities:
+        parts.append("# Installed agents and tools (generated)\n" + ctx.capabilities)
+    parts.append(load_prompt(Path(__file__).parent.parent, "guardrails.md"))
+    mode = "DRY RUN (approved emails are not sent)" if ctx.settings.outreach.dry_run else "LIVE"
+    parts.append(f"# Current mode\nOutreach: {mode}.")
     memory = read_memory(ctx.settings.paths.memory_file).strip()
     if memory:
         parts.append(f"# What you know about me (memory.md)\n{memory[:4000]}")

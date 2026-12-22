@@ -21,6 +21,7 @@ from app.registry.agents import AgentRegistry, AgentSpec
 
 FALLBACK_INTENT = "general_chat"
 PATH_RE = re.compile(r"(?:~|/)[^\s'\"]+\.[A-Za-z0-9]{1,5}|[A-Za-z]:\\[^\s'\"]+\.[A-Za-z0-9]{1,5}")
+BARE_FILE_RE = re.compile(r"(?<![\w/~.-])[\w][\w.-]*\.[A-Za-z0-9]{2,4}\b")  # jane-doe.pdf
 LONG_TEXT = 200  # a message this long can itself be the payload (e.g. a pasted JD)
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
@@ -42,12 +43,18 @@ def last_human(state: OrchestratorState) -> str:
 
 
 def find_paths(text: str, exts: list[str] | None = None) -> list[str]:
+    """Paths in a message. With `exts`, bare file names (jane-doe.pdf) count too; the agent
+    resolves them (outreach looks in paths.linkedin_pdfs)."""
     out = []
     for m in PATH_RE.findall(text or ""):
         p = m.rstrip(".,);:")
         if exts and Path(p).suffix.lower() not in exts:
             continue
         out.append(p)
+    if exts and not out:
+        for m in BARE_FILE_RE.findall(text or ""):
+            if Path(m).suffix.lower() in exts and "@" not in m:
+                out.append(m)
     return out
 
 

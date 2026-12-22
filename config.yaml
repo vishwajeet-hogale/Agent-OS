@@ -81,7 +81,7 @@ outreach:
 paths:
   resumes: ~/Desktop/JobHunt/Resumes
   interviews: null                # optional folder to import notes from; notes live in Postgres
-  linkedin_pdfs: null             # set when known
+  linkedin_pdfs: ~/Desktop/JobHunt/LinkedIn   # drop LinkedIn profile PDFs here; say "reach out to jane-doe.pdf"
   skills: ./skills
   memory_file: ./memory.md
   allowlist: [./skills, ./memory.md]

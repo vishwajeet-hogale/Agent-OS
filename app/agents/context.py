@@ -16,6 +16,7 @@ class AgentContext:
     tools: ToolBox | None = None
     name: str = ""
     thinking_overrides: dict[str, bool] = field(default_factory=dict)
+    capabilities: str = ""  # generated summary of agents and tools (for the chat prompt)
 
     def thinking(self, node: str) -> bool:
         """Per-agent override (manifest) beats config, but the master switch always wins."""

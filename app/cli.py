@@ -158,7 +158,7 @@ async def _drive(
 async def _resolve_interrupts(sink, approvals, interrupts):
     """Ask me about each interrupt. Returns the resume value, an id->value map, or None (later)."""
     from app.registry.approvals import APPROVAL_KINDS
-    from app.ui.tui import ask_approval, edit_in_editor, render_approval
+    from app.ui.tui import ask_approval, ask_instruction, edit_in_editor, render_approval
 
     values: dict = {}
     for ev in interrupts:
@@ -168,9 +168,22 @@ async def _resolve_interrupts(sink, approvals, interrupts):
                 values[ev.interrupt_id] = {"decision": "rejected", "token": None}
                 continue
             render_approval(console, ev.payload, ev.agent)
-            choice = await asyncio.to_thread(ask_approval, console)
+            revisable = bool(ev.payload.get("revisable"))
+            instruction = ""
+            while True:
+                choice = await asyncio.to_thread(ask_approval, console, revisable)
+                if choice != "change":
+                    break
+                instruction = await asyncio.to_thread(ask_instruction, console)
+                if instruction:
+                    break
             if choice == "later":
                 return None
+            if choice == "change":
+                values[ev.interrupt_id] = await approvals.decide(
+                    ev.payload["approval_id"], "revised", None, instruction=instruction
+                )
+                continue
             tool_args = dict(ev.payload.get("tool_args") or {})
             decision = {"approve": "approved", "reject": "rejected", "edit": "edited"}[choice]
             if choice == "edit":
@@ -553,6 +566,75 @@ def db_backup() -> None:
     console.print(f"[green]{msg}[/]" if code == 0 else f"[red]{msg}[/]")
     if code != 0:
         raise typer.Exit(1)
+
+
+def _rows_table(columns: list[str], rows: list[dict]):
+    from rich.table import Table
+
+    table = Table(show_header=True, header_style="bold")
+    for c in columns[:12]:
+        table.add_column(c, overflow="fold", max_width=40)
+    for r in rows:
+        table.add_row(*["" if r.get(c) is None else str(r.get(c)) for c in columns[:12]])
+    return table
+
+
+@db_app.command("query")
+def db_query(
+    sql: str = typer.Argument(..., help="one SELECT; runs read-only under a restricted role"),
+    limit: int = typer.Option(50, help="max rows"),
+) -> None:
+    """Run a read-only SQL query over my data tables."""
+    settings, secrets = _settings(), get_secrets()
+
+    async def go() -> None:
+        from app.bootstrap import open_app
+        from app.registry.tools import ToolError
+        from app.tools.db_admin import query
+
+        async with open_app(settings, secrets, require_db=True, with_mcp=False):
+            try:
+                out = await query(sql, limit=limit)
+            except ToolError as e:
+                console.print(f"[red]{e}[/]")
+                raise typer.Exit(1) from e
+            console.print(_rows_table(out["columns"], out["rows"]))
+            if out["truncated"]:
+                console.print(f"[dim](first {limit} rows)[/]")
+
+    asyncio.run(go())
+
+
+@db_app.command("exec")
+def db_exec(
+    sql: str = typer.Argument(..., help="one INSERT/UPDATE/DELETE on a writable table"),
+    yes: bool = typer.Option(False, "--yes", help="skip the confirmation (not recommended)"),
+) -> None:
+    """Change my data: previews the statement (rolled back), then asks before running it."""
+    settings, secrets = _settings(), get_secrets()
+
+    async def go() -> None:
+        from app.bootstrap import open_app
+        from app.registry.tools import ToolError
+        from app.tools.db_admin import execute, preview
+
+        async with open_app(settings, secrets, require_db=True, with_mcp=False):
+            try:
+                pv = await preview(sql)
+            except ToolError as e:
+                console.print(f"[red]{e}[/]")
+                raise typer.Exit(1) from e
+            warn = " [bold red](no WHERE: every row)[/]" if pv["all_rows"] else ""
+            console.print(f"[bold]Would change {pv['affected']} row(s)[/]{warn}")
+            if pv["sample"]:
+                console.print(_rows_table(pv["columns"], pv["sample"]))
+            if not yes and not typer.confirm("Run it?"):
+                console.print("not changed")
+                return
+            out = await execute(pv["sql"])
+            console.print(f"changed {out['affected']} row(s)")
+
+    asyncio.run(go())
 
 
 @app.command()

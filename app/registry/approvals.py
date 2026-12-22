@@ -23,9 +23,10 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from app.observability import langfuse as lf
 from app.registry.tools import ToolRejected
 
-APPROVAL_KINDS = {"send_email", "memory_diff"}
-Decision = Literal["approved", "edited", "rejected"]
-SCORES = {"approved": 1.0, "edited": 0.5, "rejected": 0.0}
+APPROVAL_KINDS = {"send_email", "memory_diff", "db_write"}
+Decision = Literal["approved", "edited", "rejected", "revised"]
+# revised = I asked the agent to rewrite it (no token; a new approval follows)
+SCORES = {"approved": 1.0, "edited": 0.5, "revised": 0.5, "rejected": 0.0}
 
 
 def _sha(s: str) -> str:
@@ -185,7 +186,11 @@ class Approvals:
         return ApprovalRow(*r) if r else None
 
     async def decide(
-        self, approval_id: str, decision: Decision, tool_args: dict[str, Any] | None = None
+        self,
+        approval_id: str,
+        decision: Decision,
+        tool_args: dict[str, Any] | None = None,
+        instruction: str | None = None,
     ) -> dict[str, Any]:
         """Record my decision; returns the resume value for the paused graph (with a token)."""
         row = await self.get(approval_id)
@@ -195,7 +200,7 @@ class Approvals:
         final_args = tool_args if tool_args is not None else payload.get("tool_args")
         token = None
         token_hash = token_tool = token_args = None
-        if decision != "rejected" and payload.get("tool"):
+        if decision in ("approved", "edited") and payload.get("tool"):
             token = pysecrets.token_urlsafe(32)
             token_hash, token_tool = _sha(token), payload["tool"]
             token_args = args_hash(final_args or {})
@@ -208,7 +213,12 @@ class Approvals:
                 ),
                 {
                     "s": decision,
-                    "d": json.dumps({"decision": decision}),
+                    "d": json.dumps(
+                        {
+                            "decision": decision,
+                            **({"instruction": instruction} if instruction else {}),
+                        }
+                    ),
                     "th": token_hash,
                     "tt": token_tool,
                     "ta": token_args,
@@ -228,4 +238,5 @@ class Approvals:
             "token": token,
             "tool_args": final_args,
             "approval_id": approval_id,
+            "instruction": instruction,
         }
