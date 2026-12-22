@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from rich.console import Console, Group, RenderableType
 from rich.live import Live
@@ -216,9 +217,12 @@ class TuiSink:
 
 def render_approval(console: Console, event_payload: dict, agent: str) -> None:
     kind = event_payload.get("kind")
-    shown = event_payload.get("display") or event_payload.get("tool_args") or {}
+    shown = event_payload.get("tool_args") or {}
+    info = event_payload.get("display") or {}
     if kind == "send_email":
+        about = " · ".join(str(info[k]) for k in ("contact", "step", "category") if info.get(k))
         head = Text.assemble(
+            (about + "\n\n" if about else "", "dim"),
             ("To:      ", "bold"),
             str(shown.get("to", "")),
             "\n",
@@ -226,7 +230,7 @@ def render_approval(console: Console, event_payload: dict, agent: str) -> None:
             str(shown.get("subject", "")),
             "\n",
             ("Attach:  ", "bold"),
-            str(shown.get("attachment_path") or "-"),
+            Path(str(shown["attachment_path"])).name if shown.get("attachment_path") else "-",
             "\n",
         )
         note = event_payload.get("note")

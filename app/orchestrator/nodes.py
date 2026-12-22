@@ -22,6 +22,7 @@ from app.registry.agents import AgentRegistry, AgentSpec
 FALLBACK_INTENT = "general_chat"
 PATH_RE = re.compile(r"(?:~|/)[^\s'\"]+\.[A-Za-z0-9]{1,5}|[A-Za-z]:\\[^\s'\"]+\.[A-Za-z0-9]{1,5}")
 LONG_TEXT = 200  # a message this long can itself be the payload (e.g. a pasted JD)
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
 
 class IntentScore(BaseModel):
@@ -189,6 +190,13 @@ class Nodes:
                 for t in reversed(texts):
                     if len(t) >= LONG_TEXT:
                         return t
+            return None
+        if kind == "email":  # regex only: a model must never invent an address
+            for t in reversed(texts):
+                if m := EMAIL_RE.search(t):
+                    return m.group(0).lower()
+            return None
+        if kind == "none":  # filled by upstream agents or callers, never from the chat
             return None
         if kind.startswith("config:"):
             obj: Any = self.settings

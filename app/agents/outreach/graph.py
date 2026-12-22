@@ -1,0 +1,481 @@
+"""Outreach: find the person -> decide the step in code -> draft -> my approval -> send.
+
+The step (reach out, follow-up 1/2, or skip) is decided by code from Postgres state and dates,
+never by the model. Sending needs an approval token from my decision, goes through the cold
+mail MCP server, and is a dry run while `outreach.dry_run` is true.
+"""
+
+from __future__ import annotations
+
+import re
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, TypedDict
+
+from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.runnables import RunnableConfig
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import interrupt
+
+from app.agents.context import AgentContext
+from app.agents.outreach.schemas import OutreachInput, OutreachResult, ParsedProfile
+from app.llm.gateway import STRUCTURED_TAG
+from app.llm.structured import StructuredOutputError, structured
+from app.observability.redact import Sealed, without_tracing
+from app.prompts import load_prompt
+from app.registry.tools import REGISTRY, ToolRejected
+from app.tools.db_tools import next_follow_up
+
+NAME = "outreach"
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+LINKEDIN_RE = re.compile(r"(?:https?://)?(?:www\.)?linkedin\.com/in/[A-Za-z0-9_-]+", re.I)
+SEND_TOOL = "coldmail.send_email"
+# outreach status -> the next step, if any
+NEXT_STEP = {"new": "reach_out", "sent": "follow_up_1", "follow_up_1": "follow_up_2"}
+STEP_STATUS = {"reach_out": "sent", "follow_up_1": "follow_up_1", "follow_up_2": "follow_up_2"}
+
+
+class State(TypedDict, total=False):
+    input: dict
+    contact: dict
+    outreach: dict
+    profile: dict
+    step: str
+    skip_reason: str
+    draft: dict
+    decision: dict
+    result: dict
+
+
+def decide_step(outreach: dict | None, now: datetime) -> tuple[str | None, str]:
+    """(step, reason). Pure function of the stored state, so it is easy to test."""
+    status = (outreach or {}).get("status") or "new"
+    step = NEXT_STEP.get(status)
+    if step is None:
+        return None, f"status is {status}: nothing more to send"
+    if step != "reach_out":
+        due = (outreach or {}).get("next_follow_up_at")
+        if due is None:
+            return None, "no follow-up is scheduled"
+        due_at = datetime.fromisoformat(due) if isinstance(due, str) else due
+        if due_at > now:
+            return None, f"next follow-up is not due until {due_at.date().isoformat()}"
+    return step, ""
+
+
+def looks_like_path(s: str) -> bool:
+    s = s.strip()
+    return "\n" not in s and len(s) < 500 and bool(re.search(r"\.(pdf|txt|md)$", s, re.I))
+
+
+def split_name(name: str) -> tuple[str | None, str | None]:
+    parts = name.split()
+    if not parts:
+        return None, None
+    return parts[0], " ".join(parts[1:]) or None
+
+
+def build_graph(ctx: AgentContext, checkpointer=None):
+    tools = ctx.tools
+    assert tools is not None
+    settings = ctx.settings
+
+    def done(state: State, action: str, reason: str = "", **extra: Any) -> dict:
+        c = state.get("contact") or {}
+        d = state.get("draft") or {}
+        r = OutreachResult(
+            action=action,  # type: ignore[arg-type]
+            reason=reason,
+            contact_id=c.get("id"),
+            name=c.get("name"),
+            email=c.get("email"),
+            company=c.get("company"),
+            step=state.get("step"),
+            category=d.get("category"),
+            subject=d.get("subject"),
+            attachment=Path(d["attachment_path"]).name if d.get("attachment_path") else None,
+            status=(state.get("outreach") or {}).get("status"),
+            **extra,
+        )
+        return {"result": r.model_dump()}
+
+    async def categories(config: RunnableConfig) -> list[dict]:
+        return await tools.call("coldmail.list_templates", {}, config=config)
+
+    # ----- who --------------------------------------------------------------------------
+
+    async def resolve(state: State, config: RunnableConfig) -> dict:
+        inp = OutreachInput.model_validate(state["input"])
+        if inp.contact_id is not None:
+            got = await tools.call("outreach.get", {"contact_id": inp.contact_id}, config=config)
+            return {"contact": got["contact"], "outreach": got["outreach"] or {}}
+        profile = (inp.profile or "").strip()
+        if profile and (looks_like_path(profile) or len(profile) >= 200):
+            return await from_profile(profile, inp, config)
+        query = (inp.contact or profile or inp.email or "").strip()
+        return await from_query(query, config)
+
+    async def from_query(query: str, config: RunnableConfig) -> dict:
+        matches = await tools.call("contacts.find", {"query": query, "limit": 5}, config=config)
+        if not matches:
+            return {
+                "skip_reason": f"I don't know anyone matching {query!r}. "
+                "Give me their LinkedIn PDF to add them."
+            }
+        pick = matches[0]
+        if len(matches) > 1:
+            listing = "\n".join(
+                f"{i}. {m['contact']['name']} ({m['contact'].get('company') or '?'}, "
+                f"{(m['outreach'] or {}).get('status', 'new')})"
+                for i, m in enumerate(matches, 1)
+            )
+            answer = str(
+                interrupt({"kind": "question", "question": f"Which one?\n{listing}"})
+            ).strip()
+            idx = int(answer) - 1 if answer.isdigit() else -1
+            if not 0 <= idx < len(matches):
+                return {"skip_reason": "no contact picked"}
+            pick = matches[idx]
+        return {"contact": pick["contact"], "outreach": pick["outreach"] or {}}
+
+    async def from_profile(profile: str, inp: OutreachInput, config: RunnableConfig) -> dict:
+        source_pdf = None
+        if looks_like_path(profile):
+            path = str(Path(profile).expanduser())
+            name = "pdf.extract" if path.lower().endswith(".pdf") else "fs.read_text"
+            text = await tools.call(name, {"path": path}, config=config)
+            source_pdf = path
+        else:
+            text = profile
+        cats = [c["category"] for c in await categories(config)]
+        msgs = [
+            SystemMessage(
+                content=load_prompt(__file__, "parse_profile.md").format(
+                    categories="\n".join(f"- {c}" for c in cats)
+                )
+            ),
+            HumanMessage(content=text[:6000]),
+        ]
+        try:
+            parsed = await structured(
+                ctx.gateway,
+                ParsedProfile,
+                msgs,
+                node="outreach_parse",
+                config=config,
+                thinking=ctx.thinking("outreach_parse"),
+            )
+        except StructuredOutputError as e:
+            return {"skip_reason": f"could not read the profile ({e.last_error})"}
+        p = parsed.model_dump()
+        # regexes beat a small model for exact strings; never accept an email not in the text
+        found_emails = [e.lower() for e in EMAIL_RE.findall(text)]
+        p["email"] = inp.email or (p["email"].lower() if p.get("email") in found_emails else None)
+        if p["email"] is None and found_emails:
+            p["email"] = found_emails[0]
+        if m := LINKEDIN_RE.search(text):
+            p["linkedin_url"] = "https://" + m.group(0).split("://")[-1]
+        if p.get("category") not in cats:
+            p["category"] = cats[0] if cats else None
+        if not (p.get("first_name") or p.get("last_name")):
+            return {"skip_reason": "could not find the person's name in the profile"}
+        fields = {
+            k: p.get(k)
+            for k in ("first_name", "last_name", "title", "company", "email", "linkedin_url")
+        }
+        up = await tools.call(
+            "contacts.upsert",
+            {"fields": fields, "source_pdf": source_pdf, "parsed": p},
+            config=config,
+        )
+        return {"contact": up["contact"], "outreach": up["outreach"] or {}, "profile": p}
+
+    # ----- what -------------------------------------------------------------------------
+
+    async def decide(state: State, config: RunnableConfig) -> dict:
+        if state.get("skip_reason"):
+            return {}
+        outreach = state.get("outreach") or {}
+        contact = state["contact"]
+        # a reply in Gmail means stop, whatever the stored status says
+        if (
+            contact.get("email")
+            and outreach.get("status") not in (None, "new")
+            and "gmail.search_threads" in REGISTRY
+            and "gmail.search_threads" in tools.allowed
+        ):
+            try:
+                hits = await tools.call(
+                    "gmail.search_threads",
+                    {"query": f"from:{contact['email']}", "max_results": 1},
+                    config=config,
+                )
+            except Exception:
+                hits = []
+            if hits:
+                updated = await tools.call(
+                    "outreach.update",
+                    {
+                        "contact_id": contact["id"],
+                        "changes": {"status": "replied"},
+                        "note": "reply found in Gmail",
+                    },
+                    config=config,
+                )
+                return {"outreach": updated, "skip_reason": "they already replied"}
+        step, reason = decide_step(outreach, datetime.now(UTC))
+        if step is None:
+            return {"skip_reason": reason}
+        return {"step": step}
+
+    def after_decide(state: State) -> str:
+        return "finish" if state.get("skip_reason") else "ensure_email"
+
+    async def ensure_email(state: State, config: RunnableConfig) -> dict:
+        contact = state["contact"]
+        if contact.get("email"):
+            return {}
+        answer = str(
+            interrupt(
+                {
+                    "kind": "question",
+                    "question": f"What is {contact['name']}'s email address? (leave empty to stop)",
+                }
+            )
+        )
+        m = EMAIL_RE.search(answer)
+        if not m:
+            return {"skip_reason": "no email address given"}
+        up = await tools.call(
+            "contacts.upsert",
+            {"fields": {"email": m.group(0).lower()}, "contact_id": contact["id"]},
+            config=config,
+        )
+        return {"contact": up["contact"]}
+
+    def after_email(state: State) -> str:
+        return "finish" if state.get("skip_reason") else "draft"
+
+    async def draft(state: State, config: RunnableConfig) -> dict:
+        contact, step = state["contact"], state["step"]
+        outreach = state.get("outreach") or {}
+        profile = state.get("profile") or {}
+        cats = [c["category"] for c in await categories(config)]
+        category = outreach.get("category") or profile.get("category")
+        if category not in cats:
+            category = cats[0]
+        personal = None
+        if step == "reach_out" and profile.get("facts"):
+            personal = await personal_line(profile, config)
+        first, last = contact.get("first_name"), contact.get("last_name")
+        if not first:
+            first, last = split_name(contact["name"])
+        rendered = await tools.call(
+            "coldmail.render_template",
+            {
+                "category": category,
+                "kind": "reach_out" if step == "reach_out" else "follow_up",
+                "contact_fields": {
+                    "first_name": first,
+                    "last_name": last,
+                    "title": contact.get("title"),
+                    "company": contact.get("company"),
+                    "email": contact.get("email"),
+                },
+                "personal_line": personal,
+            },
+            config=config,
+        )
+        resume_file = OutreachInput.model_validate(state["input"]).resume_file
+        attachment = resume_file or rendered.get("attachment_path")
+        return {
+            "draft": {
+                "category": category,
+                "subject": rendered["subject"],
+                "body": rendered["body"],
+                "attachment_path": attachment,
+            }
+        }
+
+    async def personal_line(profile: dict, config: RunnableConfig) -> str | None:
+        facts = "\n".join(f"- {f}" for f in profile.get("facts", [])[:3])
+        who = ", ".join(x for x in (profile.get("title"), profile.get("company")) if x)
+        msgs = [
+            SystemMessage(content=load_prompt(__file__, "personal_line.md")),
+            HumanMessage(content=f"Person: {who}\nFacts:\n{facts}"),
+        ]
+        cfg = config if settings.langfuse.trace_drafts else without_tracing(config)
+        msg = await ctx.gateway.ainvoke(
+            msgs,
+            node="outreach_personal_line",
+            config=cfg,
+            thinking=ctx.thinking("outreach_personal_line"),
+            tags=(STRUCTURED_TAG,),  # drafts are shown in the approval, not streamed
+        )
+        line = str(msg.content).strip().strip('"').strip()
+        line = line.splitlines()[0].strip() if line else ""
+        return line or None
+
+    # ----- approval & send --------------------------------------------------------------
+
+    async def approve(state: State) -> dict:
+        contact, d, step = state["contact"], state["draft"], state["step"]
+        tool_args = {
+            "to": contact["email"],
+            "subject": d["subject"],
+            "body": d["body"],
+            "attachment_path": d.get("attachment_path"),
+        }
+        thread_id = (state.get("outreach") or {}).get("gmail_thread_id")
+        label = {
+            "reach_out": "first email",
+            "follow_up_1": "follow-up 1",
+            "follow_up_2": "follow-up 2",
+        }[step]
+        decision = interrupt(
+            Sealed(
+                kind="send_email",
+                tool=SEND_TOOL,
+                tool_args=tool_args,
+                edit_field="body",
+                display={
+                    "contact": f"{contact['name']} ({contact.get('company') or '?'})",
+                    "step": label,
+                    "category": d["category"],
+                    "thread_id": thread_id,
+                },
+                note="DRY RUN: nothing will be sent" if settings.outreach.dry_run else None,
+            )
+        )
+        if not isinstance(decision, dict):
+            decision = {"decision": "rejected"}
+        return {
+            "decision": {
+                k: decision.get(k) for k in ("decision", "token", "tool_args", "approval_id")
+            }
+        }
+
+    def after_approve(state: State) -> str:
+        d = state.get("decision") or {}
+        return (
+            "send" if d.get("decision") in ("approved", "edited") and d.get("token") else "finish"
+        )
+
+    async def send(state: State, config: RunnableConfig) -> dict:
+        contact, step = state["contact"], state["step"]
+        dec = state["decision"]
+        args = dict(dec.get("tool_args") or {})
+        dry = settings.outreach.dry_run
+        if not dry:
+            sent_today = await tools.call("outreach.sends_today", {}, config=config)
+            if sent_today >= settings.outreach.max_sends_per_day:
+                return done(
+                    state,
+                    "limit",
+                    f"daily limit reached ({sent_today}/{settings.outreach.max_sends_per_day})",
+                )
+        key = f"send:{contact['id']}:{step}"
+        if dry:  # dry runs never block the real send later
+            key = f"dry:{key}:{dec.get('approval_id')}"
+        try:
+            res = await tools.call(
+                SEND_TOOL,
+                args,
+                approval_token=dec.get("token"),
+                idempotency_key=key,
+                config=config,
+            )
+        except ToolRejected as e:
+            return done(state, "failed", str(e))
+        except Exception as e:
+            return done(state, "failed", f"{e.__class__.__name__}: {e}")
+        cid = contact["id"]
+        if res.get("dry_run") or dry:
+            await tools.call(
+                "outreach.update",
+                {
+                    "contact_id": cid,
+                    "changes": {},
+                    "note": f"dry run: would send {step} '{args.get('subject')}'",
+                },
+                config=config,
+            )
+            return done(state, "dry_run", "dry run: nothing was sent")
+        now = datetime.now(UTC)
+        status = STEP_STATUS[step]
+        nxt = next_follow_up(now, status, settings.outreach.follow_up_days)
+        outreach = state.get("outreach") or {}
+        changes = {
+            "status": status,
+            "last_sent_at": now.isoformat(),
+            "next_follow_up_at": nxt.isoformat() if nxt else None,
+            "category": state["draft"]["category"],
+            "template": "reach_out" if step == "reach_out" else "follow_up",
+            "gmail_thread_id": outreach.get("gmail_thread_id") or res.get("thread_id"),
+        }
+        updated = await tools.call(
+            "outreach.update",
+            {"contact_id": cid, "changes": changes, "note": f"sent {step}"},
+            config=config,
+        )
+        return {
+            **done({**state, "outreach": updated}, "sent", thread_id=res.get("thread_id")),
+            "outreach": updated,
+        }
+
+    async def finish(state: State) -> dict:
+        if state.get("result"):
+            return {}
+        if state.get("skip_reason"):
+            return done(state, "skipped", state["skip_reason"])
+        d = state.get("decision") or {}
+        if d.get("decision") == "rejected":
+            return done(state, "rejected", "you rejected the draft")
+        return done(state, "failed", "approval did not include a token")
+
+    g = StateGraph(State)
+    for name, fn in [
+        ("resolve", resolve),
+        ("decide", decide),
+        ("ensure_email", ensure_email),
+        ("draft", draft),
+        ("approve", approve),
+        ("send", send),
+        ("finish", finish),
+    ]:
+        g.add_node(name, fn)
+    g.add_edge(START, "resolve")
+    g.add_edge("resolve", "decide")
+    g.add_conditional_edges("decide", after_decide, ["finish", "ensure_email"])
+    g.add_conditional_edges("ensure_email", after_email, ["finish", "draft"])
+    g.add_edge("draft", "approve")
+    g.add_conditional_edges("approve", after_approve, ["send", "finish"])
+    g.add_edge("send", "finish")
+    g.add_edge("finish", END)
+    return g.compile(checkpointer=checkpointer, name=NAME)
+
+
+def summarize(result: dict) -> str:
+    r = OutreachResult.model_validate(result)
+    who = r.name or "the contact"
+    if r.company:
+        who += f" ({r.company})"
+    step = {
+        "reach_out": "first email",
+        "follow_up_1": "follow-up 1",
+        "follow_up_2": "follow-up 2",
+    }.get(r.step or "", r.step or "")
+    if r.action == "sent":
+        return f'Sent the {step} to {who} <{r.email}>: "{r.subject}". Status: {r.status}.'
+    if r.action == "dry_run":
+        return (
+            f"Dry run: the {step} to {who} <{r.email}> was approved but not sent "
+            f"(outreach.dry_run is on)."
+        )
+    if r.action == "rejected":
+        return f"Not sent: you rejected the {step} to {who}."
+    if r.action == "limit":
+        return f"Not sent to {who}: {r.reason}."
+    if r.action == "skipped":
+        return f"Nothing to send to {who}: {r.reason}."
+    return f"Sending to {who} failed: {r.reason}"

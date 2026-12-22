@@ -1,0 +1,25 @@
+name: outreach
+description: Cold email a person from their LinkedIn PDF, or follow up with a known contact; every send needs my approval
+intents: [cold_email]
+input_schema: OutreachInput
+output_schema: OutreachResult
+tools:
+  - pdf.extract
+  - fs.read_text
+  - contacts.upsert
+  - contacts.find
+  - outreach.get
+  - outreach.update
+  - outreach.sends_today
+  - coldmail.list_templates
+  - coldmail.render_template
+  - coldmail.send_email
+  - gmail.search_threads
+depends_on:
+  resume_matcher: { resume_file: top_file }
+trigger: both
+keywords: [cold email, reach out, outreach, follow up with, linkedin, email this person]
+examples:
+  - "reach out to this person: ~/Downloads/Profile.pdf"
+  - "cold email the recruiter in ~/Downloads/jane.pdf, her email is jane@acme.com"
+  - "follow up with Ada Lovelace"

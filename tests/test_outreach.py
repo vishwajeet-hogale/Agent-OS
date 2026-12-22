@@ -1,0 +1,322 @@
+"""Outreach: step decisions, approval-gated sends, dry run, idempotency, redaction."""
+
+import json
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from langgraph.checkpoint.memory import InMemorySaver
+
+from app.agents.context import AgentContext
+from app.agents.outreach.graph import build_graph, decide_step, summarize
+from app.observability.redact import Sealed, mask_data
+from app.registry import tools as tool_registry
+from app.registry.approvals import Approvals, DbGuard
+from app.registry.tools import ToolBox, ToolRejected, ToolSpec
+from app.runtime import run_graph
+from app.streaming.events import ApprovalNeeded
+from app.streaming.sinks import CollectingSink
+from app.tools.deps import ToolDeps, set_tool_deps
+from tests.conftest import make_settings, stream_reply
+
+PROFILE = """Ada Lovelace
+Head of Machine Learning at Acme Robotics
+www.linkedin.com/in/ada-lovelace
+Contact: ada@acme.ai
+Experience
+Head of Machine Learning, Acme Robotics
+Leads the team building evaluation tooling for robot learning policies.
+"""
+NOW = datetime(2026, 12, 22, tzinfo=UTC)
+
+
+# ----- pure decisions ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("outreach", "step"),
+    [
+        (None, "reach_out"),
+        ({"status": "new"}, "reach_out"),
+        (
+            {"status": "sent", "next_follow_up_at": (NOW - timedelta(days=1)).isoformat()},
+            "follow_up_1",
+        ),
+        ({"status": "sent", "next_follow_up_at": (NOW + timedelta(days=2)).isoformat()}, None),
+        ({"status": "sent", "next_follow_up_at": None}, None),
+        ({"status": "follow_up_1", "next_follow_up_at": NOW.isoformat()}, "follow_up_2"),
+        ({"status": "follow_up_2"}, None),
+        ({"status": "replied"}, None),
+        ({"status": "skipped"}, None),
+    ],
+)
+def test_decide_step(outreach, step):
+    got, reason = decide_step(outreach, NOW)
+    assert got == step
+    assert bool(reason) == (step is None)
+
+
+def test_mask_and_sealed_hide_drafts_and_tokens():
+    data = {
+        "tool_args": {"to": "a@b.c", "body": "secret draft"},
+        "token": "tok-SECRET",
+        "n": [{"body": "x"}],
+    }
+    masked = mask_data(data, drafts=True)
+    assert "secret draft" not in json.dumps(masked) and "tok-SECRET" not in json.dumps(masked)
+    assert masked["tool_args"]["to"] == "a@b.c"
+    kept = mask_data(data, drafts=False)  # trace_drafts on: drafts kept, tokens still hidden
+    assert kept["tool_args"]["body"] == "secret draft" and kept["token"] != "tok-SECRET"
+    assert "secret draft" not in repr(Sealed(data)) and "secret draft" not in str(Sealed(data))
+
+
+# ----- graph against Postgres with fake cold mail tools ----------------------------------
+
+
+def handler(body):
+    system = body["messages"][0]["content"]
+    if system.startswith("You read a LinkedIn profile"):
+        return stream_reply(
+            json.dumps(
+                {
+                    "first_name": "Ada",
+                    "last_name": "Lovelace",
+                    "title": "Head of Machine Learning",
+                    "company": "Acme Robotics",
+                    "email": "invented@nowhere.com",  # not in the text: must be ignored
+                    "facts": ["leads evaluation tooling for robot learning policies"],
+                    "category": "ML, Evaluation & Agentic",
+                }
+            )
+        )
+    if system.startswith("You write one personal opening sentence"):
+        return stream_reply("Your team's evaluation tooling for robot policies caught my eye.")
+    return stream_reply("{}")
+
+
+@pytest.fixture
+def coldmail(monkeypatch):
+    calls: list[dict] = []
+
+    async def list_templates():
+        return [
+            {"category": "ML, Evaluation & Agentic"},
+            {"category": "Computer Vision & Deep Learning"},
+        ]
+
+    async def render_template(category, kind, contact_fields, personal_line=None):
+        body = f"Dear {contact_fields['first_name']},\n\n{personal_line or ''}\n\n{kind} body"
+        return {"subject": f"{kind} subject", "body": body, "attachment_path": "/r/General.pdf"}
+
+    async def send_email(to, subject, body, attachment_path=None, thread_id=None):
+        calls.append({"to": to, "subject": subject, "body": body})
+        return {"dry_run": False, "message_id": "m1", "thread_id": "th1"}
+
+    for name, fn, se in [
+        ("coldmail.list_templates", list_templates, "read"),
+        ("coldmail.render_template", render_template, "read"),
+        ("coldmail.send_email", send_email, "external"),
+    ]:
+        monkeypatch.setitem(
+            tool_registry.REGISTRY,
+            name,
+            ToolSpec(name=name, description="", side_effect=se, func=fn, redact_args=("body",)),
+        )
+    return calls
+
+
+def outreach_graph(gw, pg_engine, *, dry_run: bool):
+    settings = make_settings(outreach={"dry_run": dry_run, "max_sends_per_day": 2})
+    gw.settings = settings
+    tool_registry.load_local_tools()
+    set_tool_deps(ToolDeps(settings, pg_engine, None))
+    from app.registry.agents import AgentRegistry
+
+    spec = AgentRegistry.discover(known_tools=set(tool_registry.REGISTRY)).get("outreach")
+    box = ToolBox("outreach", spec.manifest.tools, allowlist=[], guard=DbGuard(pg_engine))
+    return build_graph(AgentContext(settings, gw, box, "outreach"), checkpointer=InMemorySaver())
+
+
+async def run(graph, gw, pg_engine, thread, inp=None, resume=None):
+    sink = CollectingSink()
+    out = await run_graph(
+        graph,
+        {"input": inp} if inp is not None else None,
+        settings=gw.settings,
+        sink=sink,
+        thread_id=thread,
+        root_agent="outreach",
+        intent="cold_email",
+        resume=resume,
+        approvals=Approvals(pg_engine),
+        graph_name="outreach",
+    )
+    return out, sink.events
+
+
+async def outreach_row(pg_engine):
+    from sqlalchemy import text
+
+    async with pg_engine.connect() as c:
+        return (
+            await c.execute(
+                text("SELECT status, gmail_thread_id, next_follow_up_at, notes FROM outreach")
+            )
+        ).one()
+
+
+async def first_approval(events):
+    (ev,) = [e for e in events if isinstance(e, ApprovalNeeded)]
+    return ev
+
+
+async def test_new_contact_sent_after_approval(fake_llm, gateway_factory, pg_engine, coldmail):
+    fake_llm.handler = handler
+    gw = gateway_factory()
+    graph = outreach_graph(gw, pg_engine, dry_run=False)
+    out, events = await run(graph, gw, pg_engine, "o1", {"profile": PROFILE})
+    assert out.status == "interrupted" and not coldmail  # nothing sent before approval
+    ev = await first_approval(events)
+    assert ev.kind == "send_email" and ev.payload["tool"] == "coldmail.send_email"
+    args = ev.payload["tool_args"]
+    assert args["to"] == "ada@acme.ai"  # from the text, not the model's invented address
+    assert "evaluation tooling" in args["body"]
+
+    approvals = Approvals(pg_engine)
+    decision = await approvals.decide(ev.payload["approval_id"], "approved", args)
+    out, _ = await run(graph, gw, pg_engine, "o1", resume=decision)
+    assert out.status == "ok"
+    assert len(coldmail) == 1 and coldmail[0]["to"] == "ada@acme.ai"
+    status, thread, nxt, _ = await outreach_row(pg_engine)
+    assert status == "sent" and thread == "th1" and nxt is not None
+
+    # same token again: consumed, so the send is refused
+    box = ToolBox("outreach", ["coldmail.send_email"], allowlist=[], guard=DbGuard(pg_engine))
+    with pytest.raises(ToolRejected):
+        await box.call("coldmail.send_email", args, approval_token=decision["token"])
+
+    # running again right away: the follow-up is not due yet
+    out, events = await run(graph, gw, pg_engine, "o2", {"contact": "Ada"})
+    assert out.status == "ok" and not [e for e in events if isinstance(e, ApprovalNeeded)]
+    assert len(coldmail) == 1
+
+
+async def test_dry_run_never_sends_and_keeps_status(fake_llm, gateway_factory, pg_engine, coldmail):
+    fake_llm.handler = handler
+    gw = gateway_factory()
+    graph = outreach_graph(gw, pg_engine, dry_run=True)
+
+    async def server_side_dry_run(to, subject, body, attachment_path=None, thread_id=None):
+        coldmail.append({"to": to, "dry": True})
+        return {"dry_run": True, "to": to}
+
+    tool_registry.REGISTRY["coldmail.send_email"].func = server_side_dry_run
+    out, events = await run(graph, gw, pg_engine, "d1", {"profile": PROFILE})
+    ev = await first_approval(events)
+    assert "DRY RUN" in (ev.payload.get("note") or "")
+    decision = await Approvals(pg_engine).decide(ev.payload["approval_id"], "approved")
+    out, _ = await run(graph, gw, pg_engine, "d1", resume=decision)
+    assert out.status == "ok"
+    status, _, _, notes = await outreach_row(pg_engine)
+    assert status == "new" and "dry run" in notes  # state untouched; the real send stays possible
+
+
+async def test_reject_and_edit(fake_llm, gateway_factory, pg_engine, coldmail):
+    fake_llm.handler = handler
+    gw = gateway_factory()
+    graph = outreach_graph(gw, pg_engine, dry_run=False)
+    approvals = Approvals(pg_engine)
+
+    _, events = await run(graph, gw, pg_engine, "r1", {"profile": PROFILE})
+    ev = await first_approval(events)
+    out, _ = await run(
+        graph,
+        gw,
+        pg_engine,
+        "r1",
+        resume=await approvals.decide(ev.payload["approval_id"], "rejected"),
+    )
+    assert out.status == "ok" and not coldmail
+
+    _, events = await run(graph, gw, pg_engine, "r2", {"contact": "ada@acme.ai"})
+    ev = await first_approval(events)
+    edited = {**ev.payload["tool_args"], "body": "My own words."}
+    dec = await approvals.decide(ev.payload["approval_id"], "edited", edited)
+    out, _ = await run(graph, gw, pg_engine, "r2", resume=dec)
+    assert coldmail and coldmail[-1]["body"] == "My own words."
+
+
+async def test_asks_for_missing_email(fake_llm, gateway_factory, pg_engine, coldmail):
+    fake_llm.handler = handler
+    gw = gateway_factory()
+    graph = outreach_graph(gw, pg_engine, dry_run=False)
+    _, events = await run(
+        graph, gw, pg_engine, "e1", {"profile": PROFILE.replace("ada@acme.ai", "")}
+    )
+    (q,) = [e for e in events if isinstance(e, ApprovalNeeded)]
+    assert q.kind == "question" and "email" in q.payload["question"]
+    _, events = await run(graph, gw, pg_engine, "e1", resume="it's ada.l@acme.ai")
+    ev = await first_approval(events)
+    assert ev.payload["tool_args"]["to"] == "ada.l@acme.ai"
+
+
+def test_summarize_mentions_dry_run():
+    s = summarize({"action": "dry_run", "name": "Ada", "email": "a@b.c", "step": "reach_out"})
+    assert "Dry run" in s and "first email" in s
+
+
+async def test_chat_turn_pauses_for_approval_and_resumes(
+    fake_llm, gateway_factory, pg_engine, coldmail
+):
+    """The approval interrupt inside the outreach subgraph surfaces through the orchestrator."""
+    from langchain_core.messages import HumanMessage
+
+    from app.orchestrator.graph import build_orchestrator
+    from app.registry.agents import AgentRegistry
+
+    def chat_handler(body):
+        system = body["messages"][0]["content"]
+        if system.startswith("You route"):
+            return stream_reply(
+                json.dumps({"intents": [{"intent": "cold_email", "confidence": 0.9}]})
+            )
+        if system.startswith("Extract these fields"):
+            return stream_reply("{}")
+        return handler(body)
+
+    fake_llm.handler = chat_handler
+    gw = gateway_factory()
+    settings = make_settings(outreach={"dry_run": False})
+    gw.settings = settings
+    tool_registry.load_local_tools()
+    set_tool_deps(ToolDeps(settings, pg_engine, None))
+    reg = AgentRegistry.discover(known_tools=set(tool_registry.REGISTRY))
+    graph = build_orchestrator(
+        settings, gw, reg, guard=DbGuard(pg_engine), checkpointer=InMemorySaver()
+    )
+    approvals = Approvals(pg_engine)
+
+    async def turn(text=None, resume=None):
+        sink = CollectingSink()
+        out = await run_graph(
+            graph,
+            {"messages": [HumanMessage(content=text)]} if text else None,
+            settings=settings,
+            sink=sink,
+            thread_id="chat1",
+            root_agent="orchestrator",
+            intent="chat",
+            resume=resume,
+            approvals=approvals,
+            graph_name="orchestrator",
+        )
+        return out, sink.events
+
+    out, events = await turn("please reach out to this person:\n" + PROFILE * 2)
+    assert out.status == "interrupted"
+    ev = await first_approval(events)
+    assert ev.kind == "send_email" and ev.agent == "outreach"
+    assert len(await approvals.pending()) == 1
+    dec = await approvals.decide(ev.payload["approval_id"], "approved")
+    out, _ = await turn(resume=dec)
+    assert out.status == "ok" and "Sent the first email to Ada Lovelace" in out.final
+    assert len(coldmail) == 1
