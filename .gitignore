@@ -1,0 +1,27 @@
+# secrets
+.env
+.env.*
+!.env.example
+secrets/
+token*.json
+credentials*.json
+
+# local data (Postgres data dir lives on the host so it survives container failures)
+data/
+backups/
+logs/
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# os / editors
+.DS_Store
+.idea/
+.vscode/
