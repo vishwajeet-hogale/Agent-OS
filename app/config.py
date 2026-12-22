@@ -136,6 +136,12 @@ class PathSettings(BaseModel):
         return [_resolve(p) for p in v]
 
 
+class OrchestratorSettings(BaseModel):
+    intent_threshold: float = 0.5  # accept an intent at or above this confidence
+    confirm_threshold: float = 0.3  # between this and intent_threshold: ask me to confirm
+    max_ask_rounds: int = 3
+
+
 class LangfuseSettings(BaseModel):
     enabled: bool = True
     user_id: str = "me"
@@ -170,6 +176,7 @@ class Settings(BaseSettings):
     schedule: dict[str, str] = Field(default_factory=dict)
     langfuse: LangfuseSettings = LangfuseSettings()
     logging: LoggingSettings = LoggingSettings()
+    orchestrator: OrchestratorSettings = OrchestratorSettings()
 
     @classmethod
     def settings_customise_sources(

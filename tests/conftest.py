@@ -111,3 +111,66 @@ def gateway_factory(fake_llm: FakeLLM):
         return Gateway(make_settings(**overrides), cache_path=None, http_client=client)
 
     return make
+
+
+# ----- Postgres integration fixtures (separate test database; skipped if Postgres is down) -----
+
+import hashlib  # noqa: E402
+import math  # noqa: E402
+import re  # noqa: E402
+
+import psycopg  # noqa: E402
+from sqlalchemy import text as sql_text  # noqa: E402
+from sqlalchemy.ext.asyncio import create_async_engine  # noqa: E402
+
+from app.config import database_url, get_secrets, get_settings, libpq_url  # noqa: E402
+
+TEST_DB = "agentos_test"
+
+
+@pytest.fixture(scope="session")
+def pg_test_url() -> str:
+    url = database_url(get_settings(), get_secrets())
+    admin = libpq_url(url)
+    try:
+        with psycopg.connect(admin, connect_timeout=2, autocommit=True) as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM pg_database WHERE datname = %s", (TEST_DB,)
+            ).fetchone()
+            if not exists:
+                conn.execute(f"CREATE DATABASE {TEST_DB}")
+    except psycopg.OperationalError:
+        pytest.skip("Postgres not reachable")
+    return url.rpartition("/")[0] + "/" + TEST_DB
+
+
+@pytest.fixture
+async def pg_engine(pg_test_url):
+    from app.db.models import Base
+
+    engine = create_async_engine(pg_test_url)
+    async with engine.begin() as conn:
+        await conn.execute(sql_text("CREATE EXTENSION IF NOT EXISTS vector"))
+        await conn.run_sync(Base.metadata.drop_all)
+        await conn.run_sync(Base.metadata.create_all)
+    yield engine
+    await engine.dispose()
+
+
+class FakeEmbedder:
+    """Deterministic bag-of-words embeddings: similar words -> similar vectors."""
+
+    dim = 768
+
+    async def embed_documents(self, texts):
+        return [self._vec(t) for t in texts]
+
+    async def embed_query(self, text):
+        return self._vec(text)
+
+    def _vec(self, t: str) -> list[float]:
+        v = [0.0] * self.dim
+        for w in re.findall(r"[a-z0-9]+", t.lower()):
+            v[int(hashlib.md5(w.encode()).hexdigest(), 16) % self.dim] += 1.0
+        n = math.sqrt(sum(x * x for x in v)) or 1.0
+        return [x / n for x in v]

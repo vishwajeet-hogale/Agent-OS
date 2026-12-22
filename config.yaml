@@ -41,6 +41,13 @@ thinking:
     planner: true
     interview_coach: true
     memory_curator: true
+    resume_rank: false
+    intent: false
+
+orchestrator:
+  intent_threshold: 0.5           # accept an intent at or above this confidence
+  confirm_threshold: 0.3          # between the two: ask me to confirm instead of guessing
+  max_ask_rounds: 3
 
 embeddings:
   active: ollama
@@ -73,7 +80,7 @@ outreach:
 
 paths:
   resumes: ~/Desktop/JobHunt/Resumes
-  interviews: null                # set when known
+  interviews: null                # optional folder to import notes from; notes live in Postgres
   linkedin_pdfs: null             # set when known
   skills: ./skills
   memory_file: ./memory.md

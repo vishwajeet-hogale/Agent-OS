@@ -77,6 +77,7 @@ class Persistence:
     runs: RunsRepo | None
     durable: bool  # False when Postgres was unreachable and we fell back to memory
     reason: str | None = None
+    engine: AsyncEngine | None = None
 
 
 @asynccontextmanager
@@ -98,7 +99,7 @@ async def open_persistence(
         async with AsyncPostgresSaver.from_conn_string(
             libpq_url(database_url(settings, secrets))
         ) as saver:
-            yield Persistence(saver, RunsRepo(engine), durable=True)
+            yield Persistence(saver, RunsRepo(engine), durable=True, engine=engine)
     finally:
         await engine.dispose()
 
