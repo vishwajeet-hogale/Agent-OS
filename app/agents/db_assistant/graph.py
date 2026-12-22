@@ -44,6 +44,16 @@ def schema_text(tables: list[dict]) -> str:
     )
 
 
+def sectors_text(sectors: dict) -> str:
+    """Company groups as SQL hints, e.g. AV = autonomous_vehicles = company ILIKE any of ..."""
+    lines = []
+    for name, sec in sectors.items():
+        pats = [f"'{c[1:]}' (exact)" if c.startswith("=") else f"'%{c}%'" for c in sec.companies]
+        alias = f" (also called: {', '.join(sec.aliases[:4])})" if sec.aliases else ""
+        lines.append(f"- {name}{alias}: contacts.company ILIKE any of {', '.join(pats)}")
+    return "\n".join(lines) or "- (none defined)"
+
+
 def build_graph(ctx: AgentContext, checkpointer=None):
     tools = ctx.tools
     assert tools is not None
@@ -52,7 +62,9 @@ def build_graph(ctx: AgentContext, checkpointer=None):
         """Ask for SQL; a read runs at once (retrying once with the database's error)."""
         req = DbAssistantInput.model_validate(state["input"]).request
         tables = await tools.call("db.schema", {}, config=config)
-        system = load_prompt(__file__, "sql.md").format(schema=schema_text(tables))
+        system = load_prompt(__file__, "sql.md").format(
+            schema=schema_text(tables), sectors=sectors_text(ctx.settings.sectors)
+        )
         msgs = [SystemMessage(content=system), HumanMessage(content=req)]
         error = None
         for _ in range(MAX_SQL_TRIES):

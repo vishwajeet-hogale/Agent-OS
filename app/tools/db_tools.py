@@ -315,6 +315,35 @@ COMPANY_SUFFIX = re.compile(
 )
 
 
+def find_sector(term: str | None) -> tuple[str, list[str]] | None:
+    """(sector, company entries) when `term` names a sector or one of its aliases ('AV')."""
+    if not term or not term.strip():
+        return None
+    from app.tools.deps import deps
+
+    t = re.sub(r"\b(companies|company|industry|sector|space|startups?)\b", " ", term.lower())
+    t = re.sub(r"\s+", " ", t).strip(" .,")
+    for name, sec in deps().settings.sectors.items():
+        names = {name.lower(), name.lower().replace("_", " "), *(a.lower() for a in sec.aliases)}
+        if t in names:
+            return name, sec.companies
+    return None
+
+
+def sector_condition(companies: list[str], params: dict[str, Any], prefix: str = "sec") -> str:
+    """SQL matching contacts.company against a sector's entries (substring, or '=exact')."""
+    ors = []
+    for i, entry in enumerate(companies):
+        key = f"{prefix}{i}"
+        if entry.startswith("="):
+            params[key] = entry[1:].strip().lower()
+            ors.append(f"lower(trim(coalesce(c.company, ''))) = :{key}")
+        else:
+            params[key] = f"%{entry.strip().lower()}%"
+            ors.append(f"lower(coalesce(c.company, '')) LIKE :{key}")
+    return "(" + (" OR ".join(ors) or "FALSE") + ")"
+
+
 def status_filter(status: str | None) -> list[str] | None:
     """Outreach statuses for a phrase like 'not contacted' or 'replied' (None = any)."""
     if not status or not status.strip():
@@ -334,8 +363,8 @@ def _company_key(company: str) -> str:
 
 @register_tool(
     "contacts.search",
-    "Search my contacts by company, title, name, location, industry, seniority, outreach "
-    "status or free text; returns the total and the matching contacts",
+    "Search my contacts by company, sector (e.g. AV = autonomous vehicles), title, name, "
+    "location, industry, seniority, outreach status or free text",
     "read",
 )
 async def search_contacts(
@@ -347,6 +376,7 @@ async def search_contacts(
     seniority: str | None = None,
     status: str | None = None,
     query: str | None = None,
+    sector: str | None = None,
     limit: int = 25,
     offset: int = 0,
 ) -> dict[str, Any]:
@@ -354,6 +384,16 @@ async def search_contacts(
 
     apollo = "coalesce(c.parsed_json->'apollo', '{}'::jsonb)"
     where, params = ["TRUE"], {}
+    # "AV" may arrive as sector, industry or even company: a sector name wins in each case
+    sec = find_sector(sector) or find_sector(industry) or find_sector(company)
+    if sec:
+        where.append(sector_condition(sec[1], params))
+        if find_sector(industry):
+            industry = None
+        if find_sector(company):
+            company = None
+    elif sector:
+        raise ValueError(f"unknown sector {sector!r}; known: {', '.join(deps_sectors())}")
     if company and (key := _company_key(company)):
         where.append("lower(coalesce(c.company, '')) LIKE :company")
         params["company"] = f"%{key}%"
@@ -410,6 +450,7 @@ async def search_contacts(
     return {
         "total": total,
         "statuses": statuses,
+        "sector": sec[0] if sec else None,
         "contacts": [
             {
                 "id": r.id,
@@ -433,11 +474,16 @@ async def search_contacts(
     "Companies I have contacts at, with how many contacts and their outreach statuses",
     "read",
 )
-async def contact_companies(query: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
+async def contact_companies(
+    query: str | None = None, limit: int = 30, sector: str | None = None
+) -> list[dict[str, Any]]:
     from sqlalchemy import text
 
     params: dict[str, Any] = {"lim": max(1, min(limit, 500))}
     cond = "c.company IS NOT NULL AND c.company <> ''"
+    if sec := (find_sector(sector) or find_sector(query)):
+        cond += " AND " + sector_condition(sec[1], params)
+        query = None
     if query and (key := _company_key(query)):
         cond += " AND lower(c.company) LIKE :q"
         params["q"] = f"%{key}%"
@@ -456,3 +502,9 @@ async def contact_companies(query: str | None = None, limit: int = 30) -> list[d
             )
         ).all()
     return [{"company": r.company, "contacts": int(r.n), "statuses": r.statuses} for r in rows]
+
+
+def deps_sectors() -> list[str]:
+    from app.tools.deps import deps
+
+    return list(deps().settings.sectors)

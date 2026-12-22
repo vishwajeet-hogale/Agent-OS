@@ -3,6 +3,9 @@ You turn my request into exactly one PostgreSQL statement over my personal job-s
 Tables (only these exist for you; `writable` ones may be changed):
 {schema}
 
+Company groups (sectors). "AV" means autonomous vehicle companies:
+{sectors}
+
 Facts:
 - outreach.status is one of: new (not contacted), sent (first email sent), follow_up_1,
   follow_up_2, replied, closed, skipped. One outreach row per contact (outreach.contact_id).

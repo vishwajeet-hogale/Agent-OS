@@ -149,6 +149,14 @@ class InboxSettings(BaseModel):
     ooo_delay_days: int = 7  # an out-of-office reply pushes the next follow-up this far
 
 
+class SectorSettings(BaseModel):
+    """A named group of companies, e.g. autonomous_vehicles. Company entries match as
+    case-insensitive substrings of contacts.company; prefix with '=' for an exact match."""
+
+    aliases: list[str] = Field(default_factory=list)
+    companies: list[str] = Field(default_factory=list)
+
+
 class ChatMemorySettings(BaseModel):
     """Long-term memory of chat sessions: every chat turn is stored and searchable."""
 
@@ -214,6 +222,7 @@ class Settings(BaseSettings):
     logging: LoggingSettings = LoggingSettings()
     orchestrator: OrchestratorSettings = OrchestratorSettings()
     chat_memory: ChatMemorySettings = ChatMemorySettings()
+    sectors: dict[str, SectorSettings] = Field(default_factory=dict)
 
     @classmethod
     def settings_customise_sources(

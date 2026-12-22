@@ -153,3 +153,23 @@ def test_summarize_companies_and_empty():
     )
     assert "| Apple | 3 | not contacted 2, replied 1 |" in out
     assert summarize({"filters": {"company": "X"}, "total": 0}) == "No contacts match (company: X)."
+
+
+async def test_sector_av_matches_company_groups(pg_engine, tmp_path):
+    await seed(pg_engine, tmp_path)
+    sectors = {
+        "autonomous_vehicles": {"aliases": ["av", "self-driving"], "companies": ["Waymo", "=Oxa"]}
+    }
+    set_tool_deps(ToolDeps(make_settings(sectors=sectors), pg_engine, None))
+    names = lambda r: sorted(c["name"] for c in r["contacts"])  # noqa: E731
+    r = await search_contacts(industry="AV")  # how slot filling usually passes it
+    assert names(r) == ["Cy Diaz"] and r["sector"] == "autonomous_vehicles"
+    assert names(await search_contacts(company="self-driving companies")) == ["Cy Diaz"]
+    assert names(await search_contacts(sector="av", title="talent")) == ["Cy Diaz"]
+    assert (await search_contacts(industry="robot"))["sector"] is None  # plain industry filter
+    comps = await contact_companies(sector="AV")
+    assert [c["company"] for c in comps] == ["Waymo"]
+    import pytest
+
+    with pytest.raises(ValueError, match="unknown sector"):
+        await search_contacts(sector="fintech")

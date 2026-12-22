@@ -8,7 +8,10 @@ class ContactFinderInput(BaseModel):
     )
     name: str | None = Field(None, description="the person's name, if one is given")
     location: str | None = Field(None, description="city, state or country, e.g. Boston")
-    industry: str | None = Field(None, description="industry, e.g. robotics, fintech")
+    industry: str | None = Field(
+        None,
+        description="industry or sector, e.g. AV (autonomous vehicles), automotive, robotics",
+    )
     status: str | None = Field(
         None,
         description=(

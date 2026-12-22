@@ -115,6 +115,21 @@ schedule:
   memory_curator: "0 23 * * *"
   db_backup: "30 3 * * *"
 
+sectors:                          # company groups ("AV companies", "automotive"); edit freely
+  # entries match as case-insensitive substrings of the company; "=name" matches exactly
+  autonomous_vehicles:
+    aliases: [av, avs, autonomous vehicle, autonomous vehicles, autonomous driving, self-driving,
+              self driving, robotaxi, robotaxis, autonomy]
+    companies: [Waymo, Zoox, Nuro, Motional, Wayve, Tesla, Cruise, Aurora, Helm.ai, Helm AI,
+                Applied Intuition, PlusAI, Plus AI, "=Plus", Torc, Woven, Gatik, May Mobility,
+                Kodiak, Pony.ai, Momenta, WeRide, "=Oxa", Aeva, Parallel Domain, Tensor Auto,
+                Ottometric,
+                # carmakers with autonomy / ADAS teams count as AV too
+                Rivian, Lucid, General Motors, Ford Motor, Toyota, Mercedes-Benz, Bosch, Sonatus]
+  automotive:
+    aliases: [automotive, automaker, automakers, car companies, oem, oems, carmakers]
+    companies: [Rivian, Lucid, General Motors, Ford Motor, Toyota, Mercedes-Benz, Bosch, Sonatus]
+
 chat_memory:                      # long-term memory of chat sessions (Postgres + pgvector IVF)
   enabled: true                   # store every chat turn; /private in chat pauses it
   max_turn_chars: 4000

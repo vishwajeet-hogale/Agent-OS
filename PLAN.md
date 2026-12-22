@@ -27,6 +27,11 @@ Status: **Phase 1 built, waiting for your review.** Phase 0 discovery ran 2026-1
 | Drafts and logs | Langfuse `mask` hides drafts (unless `langfuse.trace_drafts`) and always hides tokens and received email text. Interrupt payloads are `Sealed` dicts so their repr never leaks a draft into a trace status. JSONL logs mask the same keys |
 | Follow-ups | Steps are decided in code from Postgres state and dates. The inbox watcher lists due follow-ups, and the job starts one outreach run each that stops at approval. A rejected follow-up stops automatic re-queueing |
 | Machine | The 16 GB M3 swaps heavily with Ollama MLX, SGLang MLX and Docker all running (a 274-token rank call took 126 s). Run one model runtime at a time. Ollama's default context is 4096; raise it with `OLLAMA_CONTEXT_LENGTH=8192` if long JDs get cut off |
+| Chat memory | Every finished chat turn goes to `chat_memory` (secrets scrubbed, truncated) with a nomic embedding and a generated tsvector; search fuses ivfflat and keyword hits (RRF). Idle sessions are summarized nightly. General chat recalls other sessions automatically; `/private` pauses recording |
+| Contacts | `import coldmail-contacts` reads `data/app.db` and `contacts*.csv`. Status comes from the app's Reached Out / Followed Up / Replied columns; Apollo's Status column is kept as a note only. Phone numbers are not imported |
+| Sectors | "AV" and other groups are company lists in `config.yaml` → `sectors` (substring match, `=` exact). AV includes carmakers with autonomy teams (Rivian, Lucid, GM, ...). Contact search and the DB assistant's prompt use them |
+| DB from chat | Reads: one SELECT in a READ ONLY transaction under NOLOGIN role `agentos_reader` (data tables only). Writes: previewed in a rolled-back transaction, then run under `agentos_writer` with a one-time approval token for the exact SQL. Approvals, idempotency, checkpoints are unreachable |
+| Revising drafts | Approval cards have [c]hange: an instruction makes the agent rewrite and show a new card; no token is issued until approve |
 
 All earlier open questions are resolved.
 

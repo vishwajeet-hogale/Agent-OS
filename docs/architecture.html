@@ -1,0 +1,480 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>agent-os architecture</title>
+<!-- Source of docs/architecture.png. Re-render:
+     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --headless --disable-gpu \
+       --hide-scrollbars --force-device-scale-factor=1.5 --window-size=2200,3290 \
+       --virtual-time-budget=3000 --screenshot=docs/architecture.png docs/architecture.html -->
+<style>
+  :root {
+    --ink: #0f172a; --muted: #475569; --line: #334155;
+    --entry: #eef2ff; --entry-b: #4f46e5;
+    --run: #e0f2fe; --run-b: #0369a1;
+    --orch: #f3e8ff; --orch-b: #7e22ce;
+    --llm: #ffedd5; --llm-b: #c2410c;
+    --pol: #fee2e2; --pol-b: #b91c1c;
+    --tool: #dcfce7; --tool-b: #15803d;
+    --store: #f1f5f9; --store-b: #334155;
+    --ext: #fef9c3; --ext-b: #a16207;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: #ffffff; }
+  body { width: 2200px; height: 3290px; position: relative; color: var(--ink);
+         font-family: -apple-system, "SF Pro Text", "Helvetica Neue", Helvetica, Arial, sans-serif; }
+  svg#wires { position: absolute; inset: 0; width: 2200px; height: 3290px; pointer-events: none; z-index: 1; }
+  .box { position: absolute; border: 2px solid; border-radius: 14px; padding: 14px 18px; z-index: 2; }
+  .box h3 { margin: 0 0 6px; font-size: 21px; letter-spacing: -0.2px; }
+  .box h3 small { font-weight: 500; color: var(--muted); font-size: 15px; margin-left: 6px; }
+  .box p, .box li { margin: 0; font-size: 15px; line-height: 1.42; color: #1e293b; }
+  .box ul { margin: 4px 0 0; padding-left: 18px; }
+  code, .mono { font-family: "SF Mono", Menlo, Consolas, monospace; font-size: 13.5px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .chip { background: rgba(255,255,255,.8); border: 1px solid rgba(15,23,42,.18); border-radius: 8px;
+          padding: 3px 8px; font-size: 13.5px; font-family: "SF Mono", Menlo, monospace; }
+  .chip.hot { border-color: var(--pol-b); color: var(--pol-b); font-weight: 600; }
+  .chip.on { border-color: var(--tool-b); color: var(--tool-b); font-weight: 600; }
+  .entry { background: var(--entry); border-color: var(--entry-b); }
+  .run { background: var(--run); border-color: var(--run-b); }
+  .orch { background: var(--orch); border-color: var(--orch-b); }
+  .llm { background: var(--llm); border-color: var(--llm-b); }
+  .pol { background: var(--pol); border-color: var(--pol-b); }
+  .tool { background: var(--tool); border-color: var(--tool-b); }
+  .store { background: var(--store); border-color: var(--store-b); }
+  .ext { background: var(--ext); border-color: var(--ext-b); }
+  .sub { position: relative; border: 1.5px dashed rgba(15,23,42,.35); border-radius: 10px; padding: 8px 10px;
+         background: rgba(255,255,255,.65); margin-top: 8px; }
+  .sub b { font-size: 15px; }
+  .title { position: absolute; left: 40px; z-index: 2; }
+  .title h1 { margin: 0; font-size: 38px; letter-spacing: -0.6px; }
+  .title h2 { margin: 0; font-size: 30px; letter-spacing: -0.4px; }
+  .title p { margin: 6px 0 0; font-size: 17px; color: var(--muted); }
+  .legend { position: absolute; right: 40px; top: 34px; display: flex; gap: 14px; z-index: 2; font-size: 14px; }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .legend i { width: 16px; height: 16px; border-radius: 4px; border: 2px solid; display: inline-block; }
+  .pill { position: absolute; z-index: 2; border: 2px solid var(--orch-b); background: #fff; border-radius: 999px;
+          font-family: "SF Mono", Menlo, monospace; font-size: 15px; padding: 9px 0; text-align: center; }
+  .pill.int { border-color: var(--pol-b); color: var(--pol-b); }
+  .pill.end { background: var(--ink); color: #fff; border-color: var(--ink); }
+  .card { position: absolute; z-index: 2; border: 2px solid var(--orch-b); border-radius: 14px; background: #fff;
+          padding: 12px 14px; overflow: hidden; }
+  .card .head { display: flex; justify-content: space-between; align-items: baseline; }
+  .card h4 { margin: 0; font-size: 20px; font-family: "SF Mono", Menlo, monospace; color: var(--orch-b); }
+  .badge { font-size: 12.5px; padding: 2px 8px; border-radius: 999px; border: 1.5px solid; font-weight: 600; }
+  .badge.chat { color: var(--entry-b); border-color: var(--entry-b); }
+  .badge.both { color: var(--tool-b); border-color: var(--tool-b); }
+  .card .intent { font-size: 13.5px; color: var(--muted); margin: 3px 0 8px; }
+  .flow { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-bottom: 8px; }
+  .flow span { background: var(--orch); border: 1.5px solid var(--orch-b); border-radius: 7px; padding: 2px 7px;
+               font-family: "SF Mono", Menlo, monospace; font-size: 13px; }
+  .flow span.int { background: var(--pol); border-color: var(--pol-b); color: var(--pol-b); font-weight: 600; }
+  .flow em { font-style: normal; color: var(--muted); font-size: 13px; }
+  .card .tools { font-family: "SF Mono", Menlo, monospace; font-size: 12.5px; color: var(--tool-b); line-height: 1.5; }
+  .card .tools b { color: var(--pol-b); }
+  .card p { font-size: 14px; line-height: 1.38; margin: 6px 0 0; color: #1e293b; }
+  .divider { position: absolute; left: 40px; right: 40px; height: 0; border-top: 3px solid #e2e8f0; z-index: 0; }
+  .lbl { font-size: 13.5px; fill: #0f172a; font-family: -apple-system, Helvetica, sans-serif; font-weight: 600; }
+  .lblbg { fill: #fff; opacity: .92; }
+  ol.seq { margin: 6px 0 0; padding-left: 22px; }
+  ol.seq li { font-size: 14.5px; line-height: 1.45; }
+</style>
+</head>
+<body>
+<svg id="wires" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#334155"/>
+    </marker>
+    <marker id="arrR" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#b91c1c"/>
+    </marker>
+  </defs>
+</svg>
+
+<svg id="labels" xmlns="http://www.w3.org/2000/svg" style="position:absolute;inset:0;width:2200px;height:3290px;pointer-events:none;z-index:3"></svg>
+
+<!-- ============================== 1. SYSTEM ARCHITECTURE ============================== -->
+<div class="title" style="top:28px">
+  <h1>agent-os · system architecture</h1>
+  <p>Personal multi-agent system on LangGraph · local Qwen models · Postgres + pgvector · MCP · Langfuse. Everything runs on this Mac.</p>
+</div>
+<div class="legend">
+  <span><i style="background:var(--entry);border-color:var(--entry-b)"></i>entry points</span>
+  <span><i style="background:var(--run);border-color:var(--run-b)"></i>runtime</span>
+  <span><i style="background:var(--orch);border-color:var(--orch-b)"></i>graphs / agents</span>
+  <span><i style="background:var(--llm);border-color:var(--llm-b)"></i>models</span>
+  <span><i style="background:var(--pol);border-color:var(--pol-b)"></i>policy / approval</span>
+  <span><i style="background:var(--tool);border-color:var(--tool-b)"></i>tools</span>
+  <span><i style="background:var(--store);border-color:var(--store-b)"></i>storage</span>
+  <span><i style="background:var(--ext);border-color:var(--ext-b)"></i>external</span>
+</div>
+
+<!-- Row 1: entry points -->
+<div id="e_chat" class="box entry" style="left:40px;top:120px;width:500px;height:150px">
+  <h3>agent-os chat <small>Rich TUI</small></h3>
+  <p>Streams tokens, thinking, tool calls and approval cards. Slash commands:
+  <code>/recall</code> <code>/private</code> <code>/new</code> <code>/think</code> <code>/tools</code>. Threads resume with <code>--thread</code>.</p>
+</div>
+<div id="e_appr" class="box entry" style="left:580px;top:120px;width:500px;height:150px">
+  <h3>agent-os approvals</h3>
+  <p>Email drafts and memory.md diffs waiting for me, from chat or scheduled runs:
+  <b>approve · edit · reject · later</b>. Resumes the paused LangGraph thread by name.</p>
+</div>
+<div id="e_work" class="box entry" style="left:1120px;top:120px;width:500px;height:150px">
+  <h3>agent-os worker <small>APScheduler</small></h3>
+  <p><code>inbox_watcher 08:00 · chat_memory 22:45 · memory_curator 23:00 · db_backup 03:30</code>.
+  Preflight (Postgres + <code>gateway.healthy()</code>), catch-up of missed jobs, never sends by itself.</p>
+</div>
+<div id="e_cli" class="box entry" style="left:1660px;top:120px;width:500px;height:150px">
+  <h3>ops CLI</h3>
+  <p><code>health · db init|backup · import coldmail-contacts|interviews · memory search|stats|backfill|forget · eval · golive · gmail auth · run-job</code></p>
+</div>
+
+<!-- Row 2: runtime + langfuse -->
+<div id="runtime" class="box run" style="left:40px;top:330px;width:1700px;height:150px">
+  <h3>Runtime · <code>run_graph()</code> <small>app/runtime.py · app/streaming</small></h3>
+  <div class="chips">
+    <span class="chip">graph.astream(updates · messages · custom · tasks, subgraphs=True)</span>
+    <span class="chip">StreamAdapter → typed Events</span>
+    <span class="chip">Sinks: TUI · JSONL logs/jobs (masked)</span>
+    <span class="chip">RunsRepo → runs</span>
+    <span class="chip hot">Approvals recorder (interrupts → approvals)</span>
+    <span class="chip on">Chat-memory recorder (finished turn → chat_memory)</span>
+    <span class="chip">thread_id = conversation · run_id = turn</span>
+  </div>
+</div>
+<div id="langfuse" class="box ext" style="left:1780px;top:330px;width:380px;height:150px">
+  <h3>Langfuse Cloud</h3>
+  <p>Trace per run (session = thread). Mask hides drafts, email text and tokens unless <code>trace_drafts</code>. Eval scores.</p>
+</div>
+
+<!-- Row 3: orchestrator, agents, context -->
+<div id="orch" class="box orch" style="left:40px;top:540px;width:820px;height:230px">
+  <h3>Orchestrator graph <small>app/orchestrator · LangGraph StateGraph</small></h3>
+  <p>Classifies intents (multi-intent, confidence thresholds, keyword rescue), fills each agent's
+  input schema from the chat (paths, emails by regex, text by LLM extraction), asks me for missing
+  fields (<code>interrupt</code>), plans steps with <code>depends_on</code>, fans out with
+  <code>Send</code>, aggregates one answer.</p>
+  <div class="chips"><span class="chip">Postgres checkpointer: every thread is durable &amp; resumable</span></div>
+</div>
+<div id="agents" class="box orch" style="left:900px;top:540px;width:820px;height:230px">
+  <h3>Agents = folders <small>app/agents/&lt;name&gt;/ manifest.yaml · schemas.py · graph.py · prompts/*.md</small></h3>
+  <div class="chips">
+    <span class="chip">general_chat</span><span class="chip">resume_matcher</span><span class="chip">outreach</span>
+    <span class="chip">inbox_watcher</span><span class="chip">interview_log</span><span class="chip">interview_coach</span>
+    <span class="chip">memory_curator</span><span class="chip">contact_finder</span><span class="chip">db_assistant</span>
+  </div>
+  <p style="margin-top:10px">Discovered at startup by <code>AgentRegistry</code>. The manifest declares intents,
+  allowed tools, trigger (chat / schedule / both) and dependencies. Each agent is a subgraph
+  invoked inside an orchestrator node, so interrupts bubble up and events carry the agent name.</p>
+</div>
+<div id="context" class="box store" style="left:1760px;top:540px;width:400px;height:230px">
+  <h3>Prompt context</h3>
+  <ul>
+    <li><code>memory.md</code>: curated facts about me</li>
+    <li><code>skills/*/SKILL.md</code>: style &amp; prep guides, matched per agent and request</li>
+    <li>recalled past chats (<code>chats.search</code>)</li>
+    <li>prompts live in <code>.md</code> files next to each agent</li>
+  </ul>
+</div>
+
+<!-- Row 4: gateway, toolbox, safety -->
+<div id="gateway" class="box llm" style="left:40px;top:830px;width:820px;height:220px">
+  <h3>LLM Gateway <small>app/llm/gateway.py · OpenAI-compatible</small></h3>
+  <ul>
+    <li>Runtime is config-only: <code>llm.active: ollama | sglang</code> (or <code>AGENTOS_LLM__ACTIVE</code>)</li>
+    <li>Thinking on/off per node (<code>reasoning_effort</code> / <code>chat_template_kwargs</code>), token budget with retry</li>
+    <li>Structured output: <code>json_schema</code> when supported, else validate + retry (Pydantic v2)</li>
+    <li><code>max_concurrency: 1</code> (16 GB Mac), timeouts, capability probe cached on disk</li>
+  </ul>
+</div>
+<div id="toolbox" class="box pol" style="left:900px;top:830px;width:820px;height:220px">
+  <h3>ToolBox · policy layer <small>app/registry/tools.py · approvals.py</small></h3>
+  <ul>
+    <li>Agent may only call the tools listed in its manifest</li>
+    <li>Side effects: <b>read</b> · <b>write</b> (files only inside <code>paths.allowlist</code>) · <b>external</b></li>
+    <li><b>external</b> &amp; <code>requires_approval</code> tools need a <b>one-time approval token</b> bound to the exact tool + args hash</li>
+    <li>Idempotency keys (e.g. <code>send:{contact}:{step}</code>) stop double sends; redacted args in events &amp; traces</li>
+  </ul>
+</div>
+<div id="safety" class="box pol" style="left:1760px;top:830px;width:400px;height:220px">
+  <h3>Safety rules</h3>
+  <ul>
+    <li>No email without approval token; never while <code>dry_run</code></li>
+    <li>Gmail access for reading is read-only</li>
+    <li>File writes only inside the allowlist</li>
+    <li>No secrets / email bodies in logs or traces</li>
+    <li>Scheduled runs never act externally</li>
+  </ul>
+</div>
+
+<!-- Row 5: model runtimes, local tools, MCP -->
+<div id="models" class="box llm" style="left:40px;top:1110px;width:820px;height:250px">
+  <h3>Model runtimes <small>localhost only</small></h3>
+  <div class="sub"><b>Ollama :11434</b> <span class="chip on">active</span><br>
+    <span class="mono">qwen3.5:2b</span> chat · <span class="mono">nomic-embed-text</span> embeddings (768-d)</div>
+  <div class="sub"><b>SGLang MLX :30000</b> <span class="chip">switch in config.yaml</span><br>
+    <span class="mono">mlx-community/Qwen3-0.6B-4bit</span> · run one runtime at a time</div>
+</div>
+<div id="localtools" class="box tool" style="left:900px;top:1110px;width:560px;height:250px">
+  <h3>Local tools <small>app/tools</small></h3>
+  <p class="mono" style="font-size:13.5px;line-height:1.55">
+  contacts.upsert · find · <b>search</b> · <b>companies</b> · by_emails<br>
+  outreach.get · update · sends_today · due_follow_ups<br>
+  resumes.index · resumes.search <span style="color:var(--muted)">(pgvector IVF)</span><br>
+  interviews.add · save_scores · list<br>
+  <b>chats.search</b> · chats.session <span style="color:var(--muted)">(hybrid)</span><br>
+  memory.activity · <span style="color:var(--pol-b)">memory.write ⚑ approval</span><br>
+  <span style="color:var(--pol-b)">db.schema · query · preview · db.execute ⚑ approval</span><br>
+  fs.read_text · pdf.extract</p>
+</div>
+<div id="mcp" class="box tool" style="left:1500px;top:1110px;width:660px;height:250px">
+  <h3>MCP hub <small>app/mcp/hub.py · stdio · langchain-mcp-adapters</small></h3>
+  <div id="mcp_cold" class="sub"><b>coldmail server</b> <span class="mono" style="font-size:13px">list_templates · render_template · <span style="color:var(--pol-b)">send_email ⚑ external</span></span><br>
+  <span style="font-size:14px">Reuses the cold mail app's templates &amp; resume attachments (read-only); <code>DRY_RUN</code> forced from <code>outreach.dry_run</code>.</span></div>
+  <div id="mcp_gmail" class="sub"><b>gmail_readonly server</b> <span class="mono" style="font-size:13px">search_threads · get_thread</span><br>
+  <span style="font-size:14px">Refuses tokens with any scope beyond <code>gmail.readonly</code>.</span></div>
+</div>
+
+<!-- Row 6: storage, files, gmail -->
+<div id="pg" class="box store" style="left:40px;top:1420px;width:1080px;height:230px">
+  <h3>Postgres 16 + pgvector <small>docker · data bind-mounted to ./data/postgres · nightly pg_dump → ./backups</small></h3>
+  <div class="chips">
+    <span class="chip">runs</span><span class="chip">LangGraph checkpoints</span><span class="chip">approvals (token hashes)</span>
+    <span class="chip">idempotency</span><span class="chip">contacts (971)</span><span class="chip">outreach status &amp; follow-ups</span>
+    <span class="chip">interviews + rubric scores</span><span class="chip">resume_docs / resume_chunks · ivfflat</span>
+    <span class="chip on">chat_memory · turns + session summaries · ivfflat + tsvector GIN</span>
+    <span class="chip hot">roles agentos_reader / agentos_writer (NOLOGIN)</span>
+  </div>
+  <p style="margin-top:10px">Alembic migrations 0001–0004. IVF lists = max(1, rows / 1000), rebuilt as data grows; probes capped at lists.</p>
+</div>
+<div id="files" class="box store" style="left:1160px;top:1420px;width:480px;height:230px">
+  <h3>Files</h3>
+  <ul>
+    <li><code>~/Desktop/JobHunt/Resumes/*.pdf</code></li>
+    <li><code>~/Desktop/JobHunt/LinkedIn/*.pdf</code> (say "reach out to jane.pdf")</li>
+    <li>JD files, interview notes</li>
+    <li><code>memory.md</code>, <code>skills/</code></li>
+    <li>Cold mail repo, <b>read-only</b>: <code>data/app.db</code>, <code>contacts*.csv</code>, templates</li>
+  </ul>
+</div>
+<div id="gmailapi" class="box ext" style="left:1680px;top:1420px;width:480px;height:230px">
+  <h3>Gmail API</h3>
+  <ul>
+    <li><b>gmail.readonly</b> token: inbox watcher, reply checks</li>
+    <li><b>gmail.send</b> token: used only by the coldmail server, only after approval, only when <code>dry_run: false</code></li>
+  </ul>
+</div>
+
+<div class="divider" style="top:1700px"></div>
+
+<!-- ============================== 2. AGENT ARCHITECTURE ============================== -->
+<div class="title" style="top:1725px">
+  <h2>agent architecture · one chat turn</h2>
+  <p>Orchestrator nodes (top), the agent subgraphs it can run (cards), and the cross-cutting flows (bottom). Red = pauses for me (<code>interrupt</code>).</p>
+</div>
+
+<div id="p_start" class="pill" style="left:40px;top:1830px;width:150px">start</div>
+<div id="p_cls" class="pill" style="left:240px;top:1830px;width:200px">classify_intent</div>
+<div id="p_conf" class="pill int" style="left:490px;top:1830px;width:200px">confirm_intent?</div>
+<div id="p_req" class="pill" style="left:740px;top:1830px;width:250px">check_requirements</div>
+<div id="p_plan" class="pill" style="left:1040px;top:1830px;width:130px">plan</div>
+<div id="p_agents" class="pill" style="left:1220px;top:1830px;width:330px;background:var(--orch)">agent nodes (parallel Send)</div>
+<div id="p_gate" class="pill" style="left:1600px;top:1830px;width:120px">gate</div>
+<div id="p_agg" class="pill" style="left:1770px;top:1830px;width:180px">aggregate</div>
+<div id="p_end" class="pill end" style="left:2000px;top:1830px;width:160px">END</div>
+<div id="p_ask" class="pill int" style="left:740px;top:1925px;width:250px">ask_user (missing field)</div>
+<div id="p_give" class="pill" style="left:1040px;top:1925px;width:280px">give_up (after 3 rounds)</div>
+
+<!-- agent cards -->
+<div id="c_chat" class="card" style="left:40px;top:2020px;width:684px;height:262px">
+  <div class="head"><h4>general_chat</h4><span class="badge chat">chat</span></div>
+  <div class="intent">intent: general_chat · streams its answer</div>
+  <div class="flow"><span>recall</span><em>→</em><span>chat</span></div>
+  <div class="tools">chats.search · chats.session</div>
+  <p>Searches past sessions for every message (skips this thread's recent turns), adds memory.md and matching skills, then answers. "What did we discuss last week about X?" works because of time-phrase filters.</p>
+</div>
+<div id="c_resume" class="card" style="left:758px;top:2020px;width:684px;height:262px">
+  <div class="head"><h4>resume_matcher</h4><span class="badge chat">chat</span></div>
+  <div class="intent">intent: match_resume</div>
+  <div class="flow"><span>load_jd</span><em>→</em><span>index</span><em>→</em><span>retrieve</span><em>→</em><span>rank</span><em>→</em><span>keywords</span></div>
+  <div class="tools">fs.read_text · pdf.extract · resumes.index · resumes.search</div>
+  <p>Re-embeds only changed resume PDFs, nearest-neighbour search over chunks (IVF), ranks variants, lists missing JD keywords. Its <code>top_file</code> feeds outreach as the attachment.</p>
+</div>
+<div id="c_out" class="card" style="left:1476px;top:2020px;width:684px;height:262px">
+  <div class="head"><h4>outreach</h4><span class="badge both">chat + schedule</span></div>
+  <div class="intent">intent: cold_email · depends_on resume_matcher</div>
+  <div class="flow"><span>resolve</span><em>→</em><span>decide</span><em>→</em><span class="int">ensure_email</span><em>→</em><span>draft</span><em>→</em><span class="int">approve</span><em>⇄</em><span>revise</span><em>→</em><span>send</span><em>→</em><span>finish</span></div>
+  <div class="tools">contacts.* · outreach.* · coldmail.list/render_template · <b>coldmail.send_email</b> · gmail.search_threads · chats.search</div>
+  <p>LinkedIn PDF or known contact → new / follow-up / skip decided in code (reply check, follow-up days) → template + one personal line (+ what I said about them in past chats) → approval card: approve, <b>[c]hange</b> in words (rewritten, new card), edit, reject, later → send or dry run.</p>
+</div>
+<div id="c_inbox" class="card" style="left:40px;top:2310px;width:684px;height:262px">
+  <div class="head"><h4>inbox_watcher</h4><span class="badge both">chat + schedule</span></div>
+  <div class="intent">intent: check_inbox · daily 08:00</div>
+  <div class="flow"><span>fetch</span><em>→</em><span>classify</span><em>→</em><span>due</span></div>
+  <div class="tools">gmail.search_threads · gmail.get_thread · contacts.by_emails · outreach.update · outreach.due_follow_ups</div>
+  <p>Read-only Gmail: replies from contacts I emailed are classified (interested / rejection / out-of-office / other) and update status. The worker then queues due follow-ups as outreach runs paused at approval.</p>
+</div>
+<div id="c_ilog" class="card" style="left:758px;top:2310px;width:684px;height:262px">
+  <div class="head"><h4>interview_log</h4><span class="badge chat">chat</span></div>
+  <div class="intent">intent: add_interview</div>
+  <div class="flow"><span>save_and_score</span></div>
+  <div class="tools">fs.read_text · pdf.extract · interviews.add · interviews.save_scores</div>
+  <p>Paste notes or give a file; stored in Postgres (deduplicated by hash) and scored 1–5 on coding, system design, communication, project depth, behavioral, with evidence quotes that must appear in the notes.</p>
+</div>
+<div id="c_coach" class="card" style="left:1476px;top:2310px;width:684px;height:262px">
+  <div class="head"><h4>interview_coach</h4><span class="badge chat">chat</span></div>
+  <div class="intent">intent: interview_report</div>
+  <div class="flow"><span>load</span><em>→</em><span>report</span></div>
+  <div class="tools">interviews.list · interviews.save_scores</div>
+  <p>Scores anything unscored, computes trends per dimension (slope), picks the 3 weakest areas and writes advice using the interview-prep skill.</p>
+</div>
+<div id="c_mem" class="card" style="left:40px;top:2600px;width:684px;height:262px">
+  <div class="head"><h4>memory_curator</h4><span class="badge both">chat + schedule</span></div>
+  <div class="intent">intent: curate_memory · nightly 23:00</div>
+  <div class="flow"><span>gather</span><em>→</em><span>propose</span><em>→</em><span class="int">approve</span><em>→</em><span>write</span></div>
+  <div class="tools">memory.activity · <b>memory.write</b></div>
+  <p>Reads recent runs, proposes new facts as a unified diff of memory.md (deduplicated, secret-looking lines dropped). Written only after approval, refused if the file changed meanwhile.</p>
+</div>
+<div id="c_find" class="card" style="left:758px;top:2600px;width:684px;height:262px">
+  <div class="head"><h4>contact_finder</h4><span class="badge chat">chat</span></div>
+  <div class="intent">intent: find_contacts</div>
+  <div class="flow"><span>find</span></div>
+  <div class="tools">contacts.search · contacts.companies</div>
+  <p>"Who do I know at NVIDIA?", "recruiters at Waymo I haven't emailed": filters by company, title (aliases), location, industry, seniority and outreach status; lists companies when no filter is given.</p>
+</div>
+
+<div id="c_db" class="card" style="left:1476px;top:2600px;width:684px;height:262px">
+  <div class="head"><h4>db_assistant</h4><span class="badge chat">chat</span></div>
+  <div class="intent">intent: query_db</div>
+  <div class="flow"><span>plan_and_read</span><em>→</em><span class="int">approve</span><em>⇄</em><span>apply</span></div>
+  <div class="tools">db.schema · db.query · db.preview · <b>db.execute</b></div>
+  <p>Talk to my data: the model writes one SQL statement. Reads run READ ONLY under the <code>agentos_reader</code> role; writes are previewed (rolled back) with affected rows, then run under <code>agentos_writer</code> only with my token. Edited SQL is previewed again.</p>
+</div>
+
+<!-- cross-cutting flows -->
+<div id="f_appr" class="box pol" style="left:40px;top:2905px;width:700px;height:330px">
+  <h3>Approval → send</h3>
+  <ol class="seq">
+    <li><code>draft</code> builds To / Subject / Body / attachment</li>
+    <li><code>interrupt(Sealed payload)</code> pauses the thread; the draft never reaches logs or traces</li>
+    <li>Runtime records it in <code>approvals</code>; TUI shows the card (or later: <code>agent-os approvals</code>)</li>
+    <li><b>[c]hange</b>: I say what to change, the agent rewrites, a new card appears (no token)</li>
+    <li>approve / edit issues a <b>one-time token</b> bound to tool + SHA-256 of the exact args</li>
+    <li>ToolBox consumes the token, claims the idempotency key, calls <code>coldmail.send_email</code></li>
+    <li>MCP server sends via gmail.send only if <code>DRY_RUN=false</code>; daily send limit applies</li>
+    <li>outreach updates status, last sent, next follow-up, Gmail thread</li>
+  </ol>
+</div>
+<div id="f_mem" class="box tool" style="left:770px;top:2905px;width:700px;height:330px">
+  <h3>Memory layers</h3>
+  <ul>
+    <li><b>Short-term:</b> LangGraph checkpoint per thread (last 10 messages go to the model)</li>
+    <li><b>Long-term chat memory:</b> every finished turn → <code>chat_memory</code> (secrets scrubbed, truncated, nomic embedding); idle sessions summarized nightly into one searchable row</li>
+    <li><b>Search:</b> vector (ivfflat, iterative scan) + keyword (tsvector, OR-ed terms) fused with reciprocal rank fusion; relevance gate; date filters</li>
+    <li><b>Curated:</b> memory.md, changed only through approved diffs</li>
+    <li><b>Skills:</b> markdown guides loaded when relevant</li>
+    <li><code>/private</code> pauses recording · <code>agent-os memory forget</code> deletes</li>
+  </ul>
+</div>
+<div id="f_sched" class="box entry" style="left:1500px;top:2905px;width:660px;height:330px">
+  <h3>Scheduled jobs</h3>
+  <ol class="seq">
+    <li>worker fires (cron); missed runs caught up on start, retried once after 30 min</li>
+    <li>preflight: Postgres reachable + model healthy, else a <code>missed</code> run row</li>
+    <li><code>inbox_watcher</code> → statuses; then due follow-ups start outreach runs that stop at approval</li>
+    <li><code>chat_memory</code> → session summaries + embeddings for anything missed</li>
+    <li><code>memory_curator</code> → memory.md diff waiting in approvals</li>
+    <li><code>db_backup</code> → pg_dump, keeps the newest 14</li>
+    <li>Start-up notice in chat lists pending approvals and last job results</li>
+  </ol>
+</div>
+
+<script>
+const svg = document.getElementById('wires');
+const NS = 'http://www.w3.org/2000/svg';
+const labelLayer = document.getElementById('labels');
+function rect(id) { const r = document.getElementById(id).getBoundingClientRect(); return {x:r.left, y:r.top, w:r.width, h:r.height}; }
+function anchor(r, side, f) {
+  f = (f === undefined) ? 0.5 : f;
+  if (side === 't') return [r.x + r.w * f, r.y];
+  if (side === 'b') return [r.x + r.w * f, r.y + r.h];
+  if (side === 'l') return [r.x, r.y + r.h * f];
+  return [r.x + r.w, r.y + r.h * f];
+}
+function label(x, y, text) {
+  const t = document.createElementNS(NS, 'text');
+  t.setAttribute('x', x); t.setAttribute('y', y); t.setAttribute('class', 'lbl'); t.setAttribute('text-anchor', 'middle');
+  t.textContent = text; labelLayer.appendChild(t);
+  const bb = t.getBBox();
+  const bg = document.createElementNS(NS, 'rect');
+  bg.setAttribute('x', bb.x - 5); bg.setAttribute('y', bb.y - 2); bg.setAttribute('width', bb.width + 10); bg.setAttribute('height', bb.height + 4);
+  bg.setAttribute('rx', 5); bg.setAttribute('class', 'lblbg');
+  labelLayer.insertBefore(bg, t);
+}
+function wire(a, b, o) {
+  o = o || {};
+  const [x1, y1] = anchor(rect(a), o.from || 'b', o.ff);
+  const [x2, y2] = anchor(rect(b), o.to || 't', o.tf);
+  const p = document.createElementNS(NS, 'path');
+  let d;
+  if (o.path) d = o.path(x1, y1, x2, y2);
+  else if ((o.from || 'b') === 'b' || (o.from || 'b') === 't') {
+    const my = (y1 + y2) / 2; d = `M${x1},${y1} C${x1},${my} ${x2},${my} ${x2},${y2}`;
+  } else { const mx = (x1 + x2) / 2; d = `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}`; }
+  p.setAttribute('d', d); p.setAttribute('fill', 'none');
+  p.setAttribute('stroke', o.red ? '#b91c1c' : '#334155'); p.setAttribute('stroke-width', o.w || 2.2);
+  if (o.dash) p.setAttribute('stroke-dasharray', '7 6');
+  p.setAttribute('marker-end', o.red ? 'url(#arrR)' : 'url(#arr)');
+  if (o.both) p.setAttribute('marker-start', o.red ? 'url(#arrR)' : 'url(#arr)');
+  svg.appendChild(p);
+  if (o.label) {
+    const L = p.getTotalLength(); const m = p.getPointAtLength(L * (o.at || 0.5));
+    label(m.x + (o.dx || 0), m.y + 5 + (o.dy || 0), o.label);
+  }
+}
+// --- system ---
+for (const e of ['e_chat', 'e_appr', 'e_work', 'e_cli']) wire(e, 'runtime', {tf: {e_chat: .14, e_appr: .45, e_work: .76, e_cli: .97}[e]});
+wire('runtime', 'langfuse', {from: 'r', to: 'l', label: 'masked traces', dy: -16});
+wire('runtime', 'orch', {ff: .25, label: 'stream one turn', dx: 70});
+wire('orch', 'agents', {from: 'r', to: 'l', ff: .3, tf: .3, label: 'Send(agent, input)', dy: -16});
+wire('context', 'agents', {from: 'l', to: 'r', ff: .5, tf: .5, label: 'prompt context', dy: -16});
+wire('orch', 'gateway', {ff: .3, tf: .3, label: 'intent · slots'});
+wire('agents', 'gateway', {ff: .12, tf: .85, label: 'LLM calls'});
+wire('agents', 'toolbox', {ff: .55, tf: .55, label: 'every tool call'});
+wire('gateway', 'models', {label: 'OpenAI-compatible HTTP'});
+wire('toolbox', 'localtools', {ff: .35, tf: .5});
+wire('toolbox', 'mcp', {ff: .8, tf: .35, label: 'stdio sessions'});
+wire('localtools', 'pg', {ff: .3, tf: .78, label: 'SQL · vectors'});
+wire('localtools', 'files', {ff: .75, tf: .35, label: 'read'});
+wire('localtools', 'models', {from: 'l', to: 'r', ff: .2, tf: .2, label: 'embeddings', dash: true, dy: -16});
+wire('mcp', 'gmailapi', {ff: .75, tf: .6, label: 'readonly · send'});
+wire('mcp', 'files', {ff: .2, tf: .85, label: 'templates (ro)', dash: true});
+wire('runtime', 'pg', {from: 'l', to: 'l', ff: .5, tf: .3, dash: true,
+  path: (x1, y1, x2, y2) => `M${x1},${y1} L18,${y1} L18,${y2} L${x2},${y2}`});
+// --- agents ---
+wire('p_start', 'p_cls', {from: 'r', to: 'l'});
+wire('p_cls', 'p_conf', {from: 'r', to: 'l', red: false, label: 'unsure', dy: -22});
+wire('p_conf', 'p_req', {from: 'r', to: 'l'});
+wire('p_req', 'p_plan', {from: 'r', to: 'l'});
+wire('p_plan', 'p_agents', {from: 'r', to: 'l'});
+wire('p_agents', 'p_gate', {from: 'r', to: 'l'});
+wire('p_gate', 'p_agg', {from: 'r', to: 'l'});
+wire('p_agg', 'p_end', {from: 'r', to: 'l'});
+wire('p_req', 'p_ask', {ff: .3, tf: .3, red: true, label: 'missing'});
+wire('p_ask', 'p_req', {from: 't', to: 'b', ff: .7, tf: .7, red: true});
+wire('p_req', 'p_give', {ff: .95, tf: .1});
+wire('p_gate', 'p_agents', {from: 't', to: 't', ff: .5, tf: .75,
+  path: (x1, y1, x2, y2) => `M${x1},${y1} C${x1},${y1 - 40} ${x2},${y2 - 40} ${x2},${y2}`});
+label(1620, 1806, 'next ready step');
+// a bus below the ask_user / give_up pills, then down into each card
+const BUS = 1992;
+for (const [c, f] of [['c_chat', .2], ['c_resume', .5], ['c_out', .8]])
+  wire('p_agents', c, {ff: f, w: 1.6, dash: true,
+    path: (x1, y1, x2, y2) => `M${x1},${y1} L${x1},${BUS} L${x2},${BUS} L${x2},${y2}`});
+label(1385, 1984, 'subgraph.ainvoke(input) · interrupts bubble up');
+wire('c_resume', 'c_out', {from: 'r', to: 'l', ff: .2, tf: .2, label: 'top_file', dy: -16});
+</script>
+</body>
+</html>
