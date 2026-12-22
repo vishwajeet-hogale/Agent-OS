@@ -21,8 +21,14 @@ Status: **Phase 1 built, waiting for your review.** Phase 0 discovery ran 2026-1
 | Remaining Q defaults | Q4 personal line in the wrapper, Q5 one-time read-only import, Q9 Langfuse Cloud. Work happens on a branch per phase |
 | Test tooling | `openai` 3.x uses `httpx2`, so the gateway takes one injectable `httpx2` client and tests use `httpx2.MockTransport` instead of respx |
 | Layout | `app/` package at the repo root, as in the spec. `app/runtime.py` (run loop) and `app/prompts.py` (prompt loader) were added |
+| MCP SDK | mcp 2.x renamed FastMCP to `MCPServer` (`mcp.server.mcpserver`) and uses snake_case fields (`input_schema`, `is_error`, `structured_content`). `app/mcp/hub.py` keeps one stdio session per server open and registers each tool as `<server>.<tool>`. Side effects come from config, never from the server |
+| Gmail (Q6) | Our own read-only server, `mcp_servers/gmail_readonly`. It uses GET requests only, accepts only a token whose scope is exactly `gmail.readonly`, and the hub drops write-like tool names. Sign-in is `agent-os gmail auth` (loopback with PKCE) |
+| Interviews (Q8) | Notes, scores and evidence live in Postgres (`interviews`). Add them in chat (`add_interview`); a folder import is optional and only reads files. A score counts only if its evidence quote is really in the notes |
+| Drafts and logs | Langfuse `mask` hides drafts (unless `langfuse.trace_drafts`) and always hides tokens and received email text. Interrupt payloads are `Sealed` dicts so their repr never leaks a draft into a trace status. JSONL logs mask the same keys |
+| Follow-ups | Steps are decided in code from Postgres state and dates. The inbox watcher lists due follow-ups, and the job starts one outreach run each that stops at approval. A rejected follow-up stops automatic re-queueing |
+| Machine | The 16 GB M3 swaps heavily with Ollama MLX, SGLang MLX and Docker all running (a 274-token rank call took 126 s). Run one model runtime at a time. Ollama's default context is 4096; raise it with `OLLAMA_CONTEXT_LENGTH=8192` if long JDs get cut off |
 
-Still open: Q6 (Gmail MCP server), Q8 (interview notes and LinkedIn PDF folders), and Langfuse keys in `.env`.
+All earlier open questions are resolved.
 
 ## 1. Environment (what I found)
 
