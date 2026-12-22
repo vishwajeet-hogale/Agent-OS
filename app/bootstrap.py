@@ -10,6 +10,7 @@ from app.config import Secrets, Settings
 from app.db.session import Persistence, open_persistence
 from app.llm.embeddings import Embedder
 from app.llm.gateway import Gateway
+from app.mcp.hub import McpHub
 from app.observability import langfuse as lf
 from app.registry.agents import AgentRegistry
 from app.registry.tools import REGISTRY, Guard, load_local_tools
@@ -26,11 +27,12 @@ class AppServices:
     registry: AgentRegistry
     guard: Guard | None
     traced: bool
+    mcp: McpHub | None = None
 
 
 @asynccontextmanager
 async def open_app(
-    settings: Settings, secrets: Secrets, *, require_db: bool = False
+    settings: Settings, secrets: Secrets, *, require_db: bool = False, with_mcp: bool = True
 ) -> AsyncIterator[AppServices]:
     gateway = Gateway(settings)
     embedder = Embedder(settings)
@@ -45,9 +47,15 @@ async def open_app(
 
                 guard = DbGuard(persist.engine)
             registry = AgentRegistry.discover(known_tools=set(REGISTRY))
-            yield AppServices(
-                settings, secrets, gateway, embedder, persist, registry, guard, traced
-            )
+            if not with_mcp:
+                yield AppServices(
+                    settings, secrets, gateway, embedder, persist, registry, guard, traced
+                )
+                return
+            async with McpHub(settings) as hub:
+                yield AppServices(
+                    settings, secrets, gateway, embedder, persist, registry, guard, traced, hub
+                )
     finally:
         await gateway.aclose()
         await embedder.aclose()

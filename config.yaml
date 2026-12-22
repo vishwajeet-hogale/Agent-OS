@@ -87,8 +87,21 @@ paths:
   allowlist: [./skills, ./memory.md]
 
 mcp:
-  coldmail: { command: "uv run python mcp_servers/coldmail/server.py" }
-  gmail: null                     # set when the read-only Gmail MCP is chosen
+  coldmail:
+    command: "python mcp_servers/coldmail/server.py"   # `python` = this venv's interpreter
+    env:
+      COLDMAIL_APP_PATH: "${COLDMAIL_APP_PATH}"
+      COLDMAIL_GMAIL_TOKEN_PATH: "${COLDMAIL_GMAIL_TOKEN_PATH}"
+      # DRY_RUN is set by agent-os from outreach.dry_run; it cannot be overridden here
+    side_effects: { list_templates: read, render_template: read, send_email: external }
+    default_side_effect: external
+    redact: { render_template: [body, personal_line], send_email: [body] }
+  gmail:
+    command: "python mcp_servers/gmail_readonly/server.py"
+    env:
+      GMAIL_TOKEN_PATH: "${GMAIL_TOKEN_PATH}"
+    read_only: true                # every tool forced to `read`; write-like tools dropped
+    redact: { get_thread: [email_text] }
 
 schedule:
   inbox_watcher: "0 8 * * *"

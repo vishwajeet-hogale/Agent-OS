@@ -142,6 +142,20 @@ class OrchestratorSettings(BaseModel):
     max_ask_rounds: int = 3
 
 
+class MCPServerSettings(BaseModel):
+    """One stdio MCP server. Tools register as `<server>.<tool>`."""
+
+    command: str
+    env: dict[str, str] = Field(default_factory=dict)  # values may be ${VAR} from .env
+    # side effect per tool name; tools not listed get `default_side_effect`
+    side_effects: dict[str, Literal["read", "write", "external"]] = Field(default_factory=dict)
+    default_side_effect: Literal["read", "write", "external"] = "external"
+    # read_only: every tool is forced to `read` and tools that look like writes are dropped
+    read_only: bool = False
+    redact: dict[str, list[str]] = Field(default_factory=dict)  # tool -> args/result keys to hide
+    timeout_s: float = 60.0
+
+
 class LangfuseSettings(BaseModel):
     enabled: bool = True
     user_id: str = "me"
@@ -172,7 +186,7 @@ class Settings(BaseSettings):
     db: DBSettings
     outreach: OutreachSettings = OutreachSettings()
     paths: PathSettings = PathSettings()
-    mcp: dict[str, dict | str | None] = Field(default_factory=dict)
+    mcp: dict[str, MCPServerSettings | None] = Field(default_factory=dict)
     schedule: dict[str, str] = Field(default_factory=dict)
     langfuse: LangfuseSettings = LangfuseSettings()
     logging: LoggingSettings = LoggingSettings()
@@ -211,6 +225,10 @@ class Secrets(BaseSettings):
     langfuse_secret_key: SecretStr | None = None
     langfuse_base_url: str | None = None
     langfuse_tracing_environment: str | None = None
+    coldmail_app_path: str | None = None
+    gmail_token_path: str | None = None
+    google_oauth_client_id: str | None = None
+    google_oauth_client_secret: SecretStr | None = None
 
     @field_validator("*", mode="before")
     @classmethod

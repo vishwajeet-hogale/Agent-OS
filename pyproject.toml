@@ -47,6 +47,9 @@ allowed-confusables = ["›", "–"]
 # line length is the formatter's job; local-disk path checks in async code are fine
 ignore = ["E501", "ASYNC240"]
 
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["typer.Option", "typer.Argument"]
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
