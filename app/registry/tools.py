@@ -94,6 +94,7 @@ def load_local_tools() -> None:
     import app.tools.db_tools
     import app.tools.fs
     import app.tools.interviews
+    import app.tools.memory
     import app.tools.pdf
     import app.tools.vectors  # noqa: F401
 

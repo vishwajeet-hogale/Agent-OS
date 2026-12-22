@@ -1,0 +1,11 @@
+name: memory_curator
+description: Proposes updates to memory.md (durable facts about me) from recent activity; I approve every change
+intents: [curate_memory]
+input_schema: MemoryInput
+output_schema: MemoryResult
+tools: [memory.activity, memory.write]
+trigger: both
+keywords: [memory, remember this, update memory, what do you know about me]
+examples:
+  - "update your memory from today"
+  - "remember what we did today"
