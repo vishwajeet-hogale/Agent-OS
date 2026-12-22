@@ -1,8 +1,28 @@
 # Agent OS: Phase 0 plan
 
-Status: **draft, waiting for answers to the open questions in section 5.**
-Spec: the "Agent OS: implementation spec" pasted into the first Claude Code session. Q10 asks whether to commit it as `SPEC.md`.
-Discovery done 2026-12-22. Nothing installed, nothing modified outside this repo.
+Status: **Phase 1 built, waiting for your review.** Phase 0 discovery ran 2026-12-22.
+
+## 0. Decisions (2026-12-22)
+
+| Topic | Decision |
+| --- | --- |
+| Runtime | Set in config. `config.yaml` has `llm.profiles.{ollama,sglang}` and `llm.active` picks one (now `ollama`). Switch with `llm.active: sglang` or `AGENTOS_LLM__ACTIVE=sglang` |
+| Model | Whatever is installed: `qwen3.5:2b` on Ollama. The SGLang profile is pre-filled with the running `mlx-community/Qwen3-0.6B-4bit` |
+| Thinking switch | Probed once per runtime and model, cached in `data/cache/llm_capabilities.json`. Both runtimes resolved to `reasoning_effort: none` |
+| Structured output | Validate and retry on both runtimes. JSON schema is unsupported on Ollama MLX and gives a grammar error on SGLang MLX. The probe turns constrained decoding on automatically once it works |
+| Reasoning field | `ChatOpenAI` drops non-OpenAI fields, so `ReasoningChatOpenAI` keeps `reasoning` (Ollama) and `reasoning_content` (SGLang) |
+| Thinking budget | `thinking.max_thinking_tokens` (1024). On overflow the call is retried with thinking off, because `reasoning_effort: low` does not cap anything |
+| Embeddings | `nomic-embed-text` on Ollama (768 dims, set in config). Resume chunks get a pgvector `ivfflat` index, with `lists` sized from the row count and rebuilt after each re-index |
+| Postgres | Docker Compose `pgvector/pgvector:pg16`. Data is bind-mounted to `./data/postgres` on the Mac, so it survives container crashes and removal and Docker resets. Durability defaults are left on, `restart: unless-stopped`, and `agent-os db backup` writes `pg_dump` files to `./backups` |
+| Without Postgres | Chat still runs, with in-memory history and a yellow warning |
+| Resumes | `~/Desktop/JobHunt/Resumes` (17 variants). `Downloaded/` is excluded |
+| Gmail credentials | OAuth client and `gmail.send` token copied from the cold mail app into `.env` and `secrets/coldmail_gmail_token.json`, both git-ignored and owner-only. The read-only inbox token is still needed (Phase 4) |
+| Cold mail repo | Read only. Templates are imported from `app.py`. Sending is reimplemented in the MCP server (Q3 recommendation) |
+| Remaining Q defaults | Q4 personal line in the wrapper, Q5 one-time read-only import, Q9 Langfuse Cloud. Work happens on a branch per phase |
+| Test tooling | `openai` 3.x uses `httpx2`, so the gateway takes one injectable `httpx2` client and tests use `httpx2.MockTransport` instead of respx |
+| Layout | `app/` package at the repo root, as in the spec. `app/runtime.py` (run loop) and `app/prompts.py` (prompt loader) were added |
+
+Still open: Q6 (Gmail MCP server), Q8 (interview notes and LinkedIn PDF folders), and Langfuse keys in `.env`.
 
 ## 1. Environment (what I found)
 
