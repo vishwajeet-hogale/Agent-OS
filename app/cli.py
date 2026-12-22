@@ -594,6 +594,72 @@ def run_job_cmd(name: str) -> None:
     asyncio.run(go())
 
 
+@import_app.command("coldmail-contacts")
+def import_coldmail_contacts(
+    db: Path | None = typer.Option(None, help="cold mail SQLite file (default: data/app.db)"),
+    csv_files: list[Path] = typer.Option(
+        None, "--csv", help="CSV lead list(s) (default: contacts*.csv in the cold mail repo)"
+    ),
+    no_csv: bool = typer.Option(False, "--no-csv", help="Only import the SQLite database"),
+    schedule_follow_ups: bool = typer.Option(
+        False, help="set follow-up dates from the old send dates (they then show up as due)"
+    ),
+) -> None:
+    """Copy contacts and their reached-out/followed-up/replied state from the cold mail app
+    (its database and CSV lead lists, all opened read-only)."""
+    from app.db.session import make_engine
+    from app.importers.coldmail import import_contacts, import_csv
+
+    settings, secrets = _settings(), get_secrets()
+    repo = (
+        Path(secrets.coldmail_app_path).expanduser().parent if secrets.coldmail_app_path else None
+    )
+    if db is None:
+        if repo is None:
+            console.print("[red]Set COLDMAIL_APP_PATH in .env or pass --db[/]")
+            raise typer.Exit(1)
+        db = repo / "data" / "app.db"
+    if not csv_files and not no_csv and repo is not None:
+        csv_files = sorted(repo.glob("contacts*.csv"))
+    sources: list[tuple[str, Path]] = []
+    if db.is_file():
+        sources.append(("db", db))
+    else:
+        console.print(f"[yellow]not found, skipped:[/] {db}")
+    for f in [] if no_csv else csv_files or []:
+        if f.is_file():
+            sources.append(("csv", f))
+        else:
+            console.print(f"[yellow]not found, skipped:[/] {f}")
+    if not sources:
+        raise typer.Exit(1)
+
+    async def go():
+        engine = make_engine(settings, secrets)
+        days = settings.outreach.follow_up_days
+        try:
+            for kind, path in sources:
+                fn = import_contacts if kind == "db" else import_csv
+                rep = await fn(
+                    engine, path, follow_up_days=days, schedule_follow_ups=schedule_follow_ups
+                )
+                console.print(
+                    f"[bold]{path.name}[/]: read {rep.read}, created {rep.created}, "
+                    f"updated {rep.updated}, skipped {rep.skipped}"
+                )
+            async with engine.connect() as conn:
+                from sqlalchemy import text as sql
+
+                rows = await conn.execute(
+                    sql("SELECT status, count(*) FROM outreach GROUP BY status ORDER BY status")
+                )
+                console.print("outreach statuses now: " + ", ".join(f"{k} {v}" for k, v in rows))
+        finally:
+            await engine.dispose()
+
+    asyncio.run(go())
+
+
 @import_app.command("interviews")
 def import_interviews(
     folder: Path | None = typer.Argument(None, help="folder of notes (default: paths.interviews)"),

@@ -18,3 +18,7 @@
 {"text": "summarize the trends in my interview scores and list my weakest areas", "expected": ["interview_report"]}
 {"text": "send a follow up to the people who haven't replied yet", "expected": ["cold_email"]}
 {"text": "any responses in Gmail to my outreach?", "expected": ["check_inbox"]}
+{"text": "who do I know at NVIDIA?", "expected": ["find_contacts"]}
+{"text": "list recruiters at Waymo I haven't emailed", "expected": ["find_contacts"]}
+{"text": "which companies do I have contacts at?", "expected": ["find_contacts"]}
+{"text": "what did we talk about last week about my Datadog onsite?", "expected": ["general_chat"]}

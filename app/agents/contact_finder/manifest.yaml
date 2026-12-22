@@ -1,0 +1,14 @@
+name: contact_finder
+description: Finds people in my contacts by company, role/title, name, location, industry or outreach status (e.g. who I have not emailed yet)
+intents: [find_contacts]
+input_schema: ContactFinderInput
+output_schema: ContactFinderResult
+tools: [contacts.search, contacts.companies]
+trigger: chat
+keywords: [who do i know at, contacts at, find contacts, people at, recruiters at, my contacts, which companies]
+examples:
+  - "who do I know at Stripe?"
+  - "find recruiters at Google I haven't emailed yet"
+  - "list my contacts in Boston working in robotics"
+  - "which companies do I have contacts at?"
+  - "who replied to my emails?"

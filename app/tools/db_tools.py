@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -270,3 +271,188 @@ async def contacts_by_emails(emails: list[str]) -> list[dict[str, Any]]:
             )
         ).all()
         return [{"contact": contact_dict(c), "outreach": outreach_dict(o)} for c, o in rows]
+
+
+# ----- contact search (by company, title, location, status ...) --------------------------------
+
+STATUS_WORDS: dict[str, tuple[str, ...]] = {
+    "new": ("new",),
+    "not contacted": ("new",),
+    "uncontacted": ("new",),
+    "never emailed": ("new",),
+    "not emailed": ("new",),
+    "haven't emailed": ("new",),
+    "followed up": ("follow_up_1", "follow_up_2"),
+    "follow up": ("follow_up_1", "follow_up_2"),
+    "follow_up": ("follow_up_1", "follow_up_2"),
+    "awaiting": ("sent", "follow_up_1", "follow_up_2"),
+    "no reply": ("sent", "follow_up_1", "follow_up_2"),
+    "not replied": ("sent", "follow_up_1", "follow_up_2"),
+    "pending": ("sent", "follow_up_1", "follow_up_2"),
+    "emailed": ("sent", "follow_up_1", "follow_up_2", "replied", "closed"),
+    "contacted": ("sent", "follow_up_1", "follow_up_2", "replied", "closed"),
+    "reached out": ("sent", "follow_up_1", "follow_up_2", "replied", "closed"),
+    "sent": ("sent", "follow_up_1", "follow_up_2", "replied", "closed"),
+    "replied": ("replied",),
+    "responded": ("replied",),
+    "closed": ("closed",),
+    "rejected": ("closed",),
+    "skipped": ("skipped",),
+}
+TITLE_ALIASES: dict[str, tuple[str, ...]] = {
+    "recruiter": ("recruit", "talent", "sourc"),
+    "recruiters": ("recruit", "talent", "sourc"),
+    "hr": ("hr", "human resources", "people"),
+    "ml": ("ml", "machine learning"),
+    "ai": ("ai", "artificial intelligence", "machine learning"),
+    "manager": ("manager", "head", "lead", "director"),
+    "swe": ("software", "swe"),
+    "founder": ("founder", "ceo"),
+}
+COMPANY_SUFFIX = re.compile(
+    r"\b(inc|llc|ltd|corp|corporation|co|company|technologies|technology|labs|group|plc|gmbh)\b\.?",
+    re.I,
+)
+
+
+def status_filter(status: str | None) -> list[str] | None:
+    """Outreach statuses for a phrase like 'not contacted' or 'replied' (None = any)."""
+    if not status or not status.strip():
+        return None
+    s = status.strip().lower()
+    if s in STATUSES:
+        return [s]
+    for phrase in sorted(STATUS_WORDS, key=len, reverse=True):  # longest phrase first
+        if phrase in s:
+            return list(STATUS_WORDS[phrase])
+    return None
+
+
+def _company_key(company: str) -> str:
+    return re.sub(r"\s+", " ", COMPANY_SUFFIX.sub(" ", company.lower())).strip(" .,")
+
+
+@register_tool(
+    "contacts.search",
+    "Search my contacts by company, title, name, location, industry, seniority, outreach "
+    "status or free text; returns the total and the matching contacts",
+    "read",
+)
+async def search_contacts(
+    company: str | None = None,
+    title: str | None = None,
+    name: str | None = None,
+    location: str | None = None,
+    industry: str | None = None,
+    seniority: str | None = None,
+    status: str | None = None,
+    query: str | None = None,
+    limit: int = 25,
+    offset: int = 0,
+) -> dict[str, Any]:
+    from sqlalchemy import text
+
+    apollo = "coalesce(c.parsed_json->'apollo', '{}'::jsonb)"
+    where, params = ["TRUE"], {}
+    if company and (key := _company_key(company)):
+        where.append("lower(coalesce(c.company, '')) LIKE :company")
+        params["company"] = f"%{key}%"
+    if title:
+        for i, word in enumerate(w for w in re.findall(r"[\w+#]+", title.lower()) if w):
+            alts = TITLE_ALIASES.get(word, (word,))
+            ors = []
+            for j, alt in enumerate(alts):
+                params[f"t{i}_{j}"] = f"%{alt}%"
+                ors.append(f"lower(coalesce(c.title, '')) LIKE :t{i}_{j}")
+            where.append("(" + " OR ".join(ors) + ")")
+    if name:
+        where.append("lower(c.name) LIKE :name")
+        params["name"] = f"%{name.strip().lower()}%"
+    if location:
+        where.append(
+            f"lower(concat_ws(' ', {apollo}->>'city', {apollo}->>'state', {apollo}->>'country')) "
+            "LIKE :loc"
+        )
+        params["loc"] = f"%{location.strip().lower()}%"
+    if industry:
+        where.append(f"lower(coalesce({apollo}->>'industry', '')) LIKE :ind")
+        params["ind"] = f"%{industry.strip().lower()}%"
+    if seniority:
+        where.append(f"lower(coalesce({apollo}->>'seniority', '')) LIKE :sen")
+        params["sen"] = f"%{seniority.strip().lower()}%"
+    if statuses := status_filter(status):
+        where.append("coalesce(o.status, 'new') = ANY(:statuses)")
+        params["statuses"] = statuses
+    if query:
+        for i, word in enumerate(re.findall(r"[\w+#.-]{2,}", query.lower())[:6]):
+            params[f"q{i}"] = f"%{word}%"
+            where.append(
+                f"lower(concat_ws(' ', c.name, c.company, c.title, c.email, "
+                f"{apollo}->>'industry', {apollo}->>'keywords', {apollo}->>'departments')) "
+                f"LIKE :q{i}"
+            )
+    cond = " AND ".join(where)
+    base = f"FROM contacts c LEFT JOIN outreach o ON o.contact_id = c.id WHERE {cond}"
+    limit = max(1, min(limit, 200))
+    async with engine().connect() as conn:
+        total = (await conn.execute(text(f"SELECT count(*) {base}"), params)).scalar_one()
+        rows = (
+            await conn.execute(
+                text(
+                    "SELECT c.id, c.name, c.title, c.company, c.email, c.linkedin_url, "
+                    f"concat_ws(', ', {apollo}->>'city', {apollo}->>'state') AS location, "
+                    "coalesce(o.status, 'new') AS status, o.last_sent_at, o.next_follow_up_at "
+                    f"{base} ORDER BY lower(c.company), lower(c.name) LIMIT :lim OFFSET :off"
+                ),
+                {**params, "lim": limit, "off": max(0, offset)},
+            )
+        ).all()
+    return {
+        "total": total,
+        "statuses": statuses,
+        "contacts": [
+            {
+                "id": r.id,
+                "name": r.name,
+                "title": r.title,
+                "company": r.company,
+                "email": r.email,
+                "linkedin_url": r.linkedin_url,
+                "location": r.location or None,
+                "status": r.status,
+                "last_sent_at": _iso(r.last_sent_at),
+                "next_follow_up_at": _iso(r.next_follow_up_at),
+            }
+            for r in rows
+        ],
+    }
+
+
+@register_tool(
+    "contacts.companies",
+    "Companies I have contacts at, with how many contacts and their outreach statuses",
+    "read",
+)
+async def contact_companies(query: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
+    from sqlalchemy import text
+
+    params: dict[str, Any] = {"lim": max(1, min(limit, 500))}
+    cond = "c.company IS NOT NULL AND c.company <> ''"
+    if query and (key := _company_key(query)):
+        cond += " AND lower(c.company) LIKE :q"
+        params["q"] = f"%{key}%"
+    async with engine().connect() as conn:
+        rows = (
+            await conn.execute(
+                text(
+                    "SELECT c.company, sum(k) AS n, "
+                    "jsonb_object_agg_strict(st, k) AS statuses FROM ("
+                    "  SELECT c.company, coalesce(o.status, 'new') AS st, count(*) AS k "
+                    "  FROM contacts c LEFT JOIN outreach o ON o.contact_id = c.id "
+                    f"  WHERE {cond} GROUP BY 1, 2"
+                    ") c GROUP BY c.company ORDER BY sum(k) DESC, c.company LIMIT :lim"
+                ),
+                params,
+            )
+        ).all()
+    return [{"company": r.company, "contacts": int(r.n), "statuses": r.statuses} for r in rows]
