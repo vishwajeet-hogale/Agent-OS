@@ -93,6 +93,7 @@ def load_local_tools() -> None:
     """Import the modules that register local tools."""
     import app.tools.db_tools
     import app.tools.fs
+    import app.tools.interviews
     import app.tools.pdf
     import app.tools.vectors  # noqa: F401
 
