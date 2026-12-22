@@ -22,6 +22,8 @@ import_app = typer.Typer(help="One-time imports (sources are opened read-only)")
 app.add_typer(import_app, name="import")
 gmail_app = typer.Typer(help="Gmail (read-only) for the inbox watcher")
 app.add_typer(gmail_app, name="gmail")
+memory_app = typer.Typer(help="Long-term chat memory (past sessions, searchable by agents)")
+app.add_typer(memory_app, name="memory")
 console = Console()
 
 
@@ -78,6 +80,8 @@ async def _chat(settings: Settings, secrets: Secrets, thread: str | None, hide: 
         _banner(settings, caps, app.persistence, app.traced, thread_id)
         await _startup_notices(app, approvals)
         sink = TuiSink(console, show_thinking=settings.thinking.show_in_ui and not hide)
+        store = _chat_store(app)
+        private = False
         while True:
             try:
                 text = (await asyncio.to_thread(console.input, "[bold]› [/]")).strip()
@@ -97,6 +101,14 @@ async def _chat(settings: Settings, secrets: Secrets, thread: str | None, hide: 
                 thread_id = new_id()
                 console.print(f"[dim]new thread {thread_id}[/]")
                 continue
+            if text == "/private":
+                private = not private
+                state = "paused: this chat is not remembered" if private else "on"
+                console.print(f"[dim]chat memory {state}[/]")
+                continue
+            if text.startswith("/recall"):
+                await _print_recall(store, text.removeprefix("/recall").strip())
+                continue
             await _drive(
                 app,
                 graph,
@@ -105,10 +117,13 @@ async def _chat(settings: Settings, secrets: Secrets, thread: str | None, hide: 
                 thread_id,
                 approvals,
                 {"messages": [HumanMessage(content=text)]},
+                chat_store=None if private else store,
             )
 
 
-async def _drive(app, graph, graph_name, sink, thread_id, approvals, graph_input, resume=None):
+async def _drive(
+    app, graph, graph_name, sink, thread_id, approvals, graph_input, resume=None, chat_store=None
+):
     """Run a graph turn and keep resolving interrupts with me until it finishes or I defer."""
     from app.runtime import run_graph
 
@@ -127,6 +142,7 @@ async def _drive(app, graph, graph_name, sink, thread_id, approvals, graph_input
                 resume=resume,
                 approvals=approvals,
                 graph_name=graph_name,
+                chat_store=chat_store,
             )
         finally:
             await sink.close()
@@ -217,7 +233,7 @@ def _banner(settings: Settings, caps, persist, traced: bool, thread_id: str) -> 
     else:
         console.print(f"[yellow]history: memory only, Postgres unreachable ({persist.reason})[/]")
     console.print("[dim]tracing: Langfuse[/]" if traced else "[dim]tracing: off[/]")
-    console.print(f"[dim]thread {thread_id} · /think /tools /new /exit[/]")
+    console.print(f"[dim]thread {thread_id} · /think /tools /recall /private /new /exit[/]")
 
 
 # ----- approvals -------------------------------------------------------------------------------
@@ -262,7 +278,158 @@ async def _approvals_cmd(settings: Settings, secrets: Secrets) -> None:
             if resume is None:
                 continue
             graph = graphs.setdefault(row.graph, build_named_graph(row.graph, app))
-            await _drive(app, graph, row.graph, sink, row.thread_id, svc, None, resume=resume)
+            await _drive(
+                app,
+                graph,
+                row.graph,
+                sink,
+                row.thread_id,
+                svc,
+                None,
+                resume=resume,
+                chat_store=_chat_store(app) if row.graph == "orchestrator" else None,
+            )
+
+
+# ----- chat memory -----------------------------------------------------------------------------
+
+
+def _chat_store(app):
+    """The long-term chat memory store, or None without Postgres or when disabled."""
+    if app.persistence.engine is None or not app.settings.chat_memory.enabled:
+        return None
+    from app.memory.chat_store import ChatStore
+
+    return ChatStore(app.persistence.engine, app.embedder, app.settings)
+
+
+async def _print_recall(store, query: str, k: int = 5) -> None:
+    from rich.markup import escape
+
+    from app.memory.chat_store import time_window
+
+    if store is None:
+        console.print("[yellow]chat memory is unavailable (Postgres down or disabled)[/]")
+        return
+    if not query:
+        console.print("[dim]usage: /recall <what to look for>[/]")
+        return
+    since, until = time_window(query)
+    hits = await store.search(query, k=k, since=since, until=until)
+    if not hits:
+        console.print("[dim]nothing relevant in past chats[/]")
+        return
+    for h in hits:
+        sim = f" · sim {h.similarity:.2f}" if h.similarity is not None else ""
+        kw = " · keywords" if h.keyword else ""
+        console.print(
+            f"[bold]#{h.id}[/] [dim]{h.at:%Y-%m-%d %H:%M} · {h.kind} · thread {h.thread_id}"
+            f"{sim}{kw}[/]"
+        )
+        console.print(escape(h.content[:600]) + ("…" if len(h.content) > 600 else ""))
+        console.print()
+
+
+@memory_app.command("search")
+def memory_search(
+    query: str = typer.Argument(..., help="What to look for, e.g. 'stripe interview last week'"),
+    k: int = typer.Option(5, help="How many results"),
+) -> None:
+    """Search past chat sessions (meaning + keywords)."""
+    settings, secrets = _settings(), get_secrets()
+
+    async def go() -> None:
+        from app.bootstrap import open_app
+
+        async with open_app(settings, secrets, require_db=True, with_mcp=False) as app:
+            await _print_recall(_chat_store(app), query, k)
+
+    asyncio.run(go())
+
+
+@memory_app.command("stats")
+def memory_stats() -> None:
+    """How much is remembered, and the IVF index size."""
+    settings, secrets = _settings(), get_secrets()
+
+    async def go() -> None:
+        from app.bootstrap import open_app
+        from app.memory.chat_store import ChatStore
+
+        async with open_app(settings, secrets, require_db=True, with_mcp=False) as app:
+            st = await ChatStore(app.persistence.engine, app.embedder, settings).stats()
+            for k_, v in st.items():
+                console.print(f"{k_:18} {v}")
+            console.print(
+                f"{'recording':18} {'on' if settings.chat_memory.enabled else 'off'}"
+                f" · auto recall {'on' if settings.chat_memory.auto_recall else 'off'}"
+            )
+
+    asyncio.run(go())
+
+
+@memory_app.command("backfill")
+def memory_backfill() -> None:
+    """Store past chat runs that predate chat memory, and embed rows that lack an embedding."""
+    settings, secrets = _settings(), get_secrets()
+
+    async def go() -> None:
+        from app.bootstrap import open_app
+        from app.memory.chat_store import ChatStore
+
+        async with open_app(settings, secrets, require_db=True, with_mcp=False) as app:
+            store = ChatStore(app.persistence.engine, app.embedder, settings)
+            added = await store.backfill_from_runs()
+            embedded = await store.embed_missing()
+            console.print(f"stored {added} past turn(s); embedded {embedded} row(s)")
+
+    asyncio.run(go())
+
+
+@memory_app.command("summarize")
+def memory_summarize() -> None:
+    """Summarize idle chat sessions now (the nightly chat_memory job)."""
+    settings, secrets = _settings(), get_secrets()
+
+    async def go() -> None:
+        from rich.markup import escape
+
+        from app.bootstrap import open_app
+        from app.scheduler.jobs import chat_memory_job
+
+        async with open_app(settings, secrets, require_db=True, with_mcp=False) as app:
+            out = await chat_memory_job(app)
+            console.print(f"[{out.status}] {escape(out.summary)}")
+
+    asyncio.run(go())
+
+
+@memory_app.command("forget")
+def memory_forget(
+    thread: str = typer.Option(None, "--thread", help="Forget a whole session"),
+    ids: list[int] = typer.Option(None, "--id", help="Forget specific rows (from search)"),
+    yes: bool = typer.Option(False, "--yes", help="Do not ask for confirmation"),
+) -> None:
+    """Delete remembered chat turns (a session or rows). Asks first."""
+    if not thread and not ids:
+        console.print("[red]give --thread or --id[/]")
+        raise typer.Exit(2)
+    what = f"session {thread}" if thread else f"rows {ids}"
+    if not yes and not typer.confirm(f"Forget {what} from chat memory?"):
+        raise typer.Exit(1)
+    settings, secrets = _settings(), get_secrets()
+
+    async def go() -> None:
+        from app.bootstrap import open_app
+        from app.memory.chat_store import ChatStore
+
+        async with open_app(settings, secrets, require_db=True, with_mcp=False) as app:
+            n = await ChatStore(app.persistence.engine, app.embedder, settings).forget(
+                thread_id=thread, ids=ids
+            )
+            console.print(f"forgot {n} row(s)")
+
+    asyncio.run(go())
 
 
 # ----- health / llm ------------------------------------------------------------------------

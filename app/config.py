@@ -149,6 +149,20 @@ class InboxSettings(BaseModel):
     ooo_delay_days: int = 7  # an out-of-office reply pushes the next follow-up this far
 
 
+class ChatMemorySettings(BaseModel):
+    """Long-term memory of chat sessions: every chat turn is stored and searchable."""
+
+    enabled: bool = True
+    max_turn_chars: int = 4000  # longer turns are truncated before storing
+    exclude_intents: list[str] = Field(default_factory=list)  # turns with these are not stored
+    auto_recall: bool = True  # general chat searches past chats on every message
+    recall_k: int = 4
+    min_similarity: float = 0.55  # vector hits below this are ignored unless keywords match
+    recall_chars: int = 2400  # budget for recalled snippets in a prompt
+    session_idle_minutes: int = 60  # a session is summarized once idle this long
+    session_min_turns: int = 2
+
+
 class MCPServerSettings(BaseModel):
     """One stdio MCP server. Tools register as `<server>.<tool>`."""
 
@@ -199,6 +213,7 @@ class Settings(BaseSettings):
     langfuse: LangfuseSettings = LangfuseSettings()
     logging: LoggingSettings = LoggingSettings()
     orchestrator: OrchestratorSettings = OrchestratorSettings()
+    chat_memory: ChatMemorySettings = ChatMemorySettings()
 
     @classmethod
     def settings_customise_sources(

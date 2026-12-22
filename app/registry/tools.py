@@ -91,6 +91,7 @@ def add_tool(spec: ToolSpec) -> None:
 
 def load_local_tools() -> None:
     """Import the modules that register local tools."""
+    import app.tools.chats
     import app.tools.db_tools
     import app.tools.fs
     import app.tools.interviews

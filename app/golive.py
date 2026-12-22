@@ -18,7 +18,7 @@ from app.config import ROOT
 
 SEND = "https://www.googleapis.com/auth/gmail.send"
 READONLY = "https://www.googleapis.com/auth/gmail.readonly"
-HEAD_REVISION = "0003"
+HEAD_REVISION = "0004"
 
 
 @dataclass

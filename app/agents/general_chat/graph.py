@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import TypedDict
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
@@ -10,9 +11,12 @@ from langgraph.graph import END, START, StateGraph
 
 from app.agents.context import AgentContext
 from app.agents.general_chat.schemas import GeneralChatInput, GeneralChatResult
+from app.memory.chat_store import format_hits, hit_from_dict
 from app.prompts import load_prompt
 from app.skills.loader import catalog, discover, skills_block
 from app.tools.memory import read_memory
+
+log = logging.getLogger(__name__)
 
 NAME = "general_chat"
 NODE = "chat"  # thinking.per_node key
@@ -34,8 +38,9 @@ def build_graph(ctx: AgentContext, checkpointer=None):
             else AIMessage(content=m["content"])
             for m in inp.history[-10:]
         ]
+        recalled = await recall(ctx, inp.message, config)
         msgs = [
-            SystemMessage(content=system_prompt(ctx, system, inp.message)),
+            SystemMessage(content=system_prompt(ctx, system, inp.message, recalled)),
             *history,
             HumanMessage(content=inp.message),
         ]
@@ -49,12 +54,38 @@ def build_graph(ctx: AgentContext, checkpointer=None):
     return g.compile(checkpointer=checkpointer, name=NAME)
 
 
-def system_prompt(ctx: AgentContext, base: str, request: str) -> str:
-    """Base prompt + memory.md + the skills catalog and any skill relevant to this request."""
+async def recall(ctx: AgentContext, message: str, config: RunnableConfig) -> str:
+    """Past chats relevant to this message, as prompt lines ('' if none or unavailable).
+    The current thread's recent turns are skipped: they are already in the history."""
+    cfg = ctx.settings.chat_memory
+    if not (cfg.enabled and cfg.auto_recall) or ctx.tools is None:
+        return ""
+    if "chats.search" not in ctx.tools.allowed:
+        return ""
+    thread = (config.get("configurable") or {}).get("thread_id")
+    try:
+        hits = await ctx.tools.call(
+            "chats.search",
+            {"query": message, "k": cfg.recall_k, "exclude_thread": thread},
+            config=config,
+        )
+    except Exception as e:  # memory is a bonus: never fail the answer over it
+        log.info("chat recall unavailable: %s", e)
+        return ""
+    return format_hits([hit_from_dict(h) for h in hits], cfg.recall_chars)
+
+
+def system_prompt(ctx: AgentContext, base: str, request: str, recalled: str = "") -> str:
+    """Base prompt + memory.md + past chats + skills catalog and any skill relevant here."""
     parts = [base]
     memory = read_memory(ctx.settings.paths.memory_file).strip()
     if memory:
         parts.append(f"# What you know about me (memory.md)\n{memory[:4000]}")
+    if recalled:
+        parts.append(
+            "# From our past conversations (dated; may be outdated; use only if relevant, "
+            "and say when you rely on it)\n" + recalled
+        )
     skills = discover(ctx.settings.paths.skills)
     if cat := catalog(skills, NAME):
         parts.append(f"# Skills available\n{cat}")

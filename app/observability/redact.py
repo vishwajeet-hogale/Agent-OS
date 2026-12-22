@@ -12,6 +12,7 @@ Safety rule: no secrets or full email bodies in logs; traces may contain drafts 
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 DRAFT_KEYS = frozenset({"body", "draft", "personal_line", "html"})
@@ -96,3 +97,29 @@ def without_tracing(config: Any) -> Any:
             if isinstance(h, CallbackHandler):
                 new.remove_handler(h)
     return {**config, "callbacks": new}
+
+
+# Secret-looking text inside free text (chat turns stored in long-term memory).
+_SECRET_PATTERNS = [
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
+    re.compile(r"\b(?:sk|pk|rk)-(?:[a-z]+-)?[A-Za-z0-9_-]{16,}"),  # sk-..., pk-lf-..., sk-ant-...
+    re.compile(r"\b(?:ghp|gho|ghs|github_pat|xox[abprs]|glpat)[-_][A-Za-z0-9_-]{16,}"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bya29\.[A-Za-z0-9_-]{20,}"),  # Google OAuth access token
+    re.compile(r"\bey[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),  # JWT
+    re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{16,}"),
+    re.compile(
+        r"(?i)\b(password|passwd|pwd|secret|api[_ -]?key|token|client[_ -]?secret)"
+        r"(\s*(?:is|=|:)\s*)\S+"
+    ),
+]
+
+
+def scrub_secrets(text: str) -> str:
+    """Replace secret-looking substrings (keys, tokens, `password: x`) with [secret]."""
+    for pat in _SECRET_PATTERNS:
+        if pat.groups >= 2:
+            text = pat.sub(lambda m: f"{m.group(1)}{m.group(2)}[secret]", text)
+        else:
+            text = pat.sub("[secret]", text)
+    return text

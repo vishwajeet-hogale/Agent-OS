@@ -1,7 +1,8 @@
 """Scheduled jobs. Safety rule: scheduled runs never take external actions by themselves.
 
 A job is an agent whose manifest trigger is `schedule` or `both` (run with empty input), or a
-built-in (`db_backup`). Every job:
+built-in (`db_backup`; `chat_memory`, which summarizes idle chat sessions and embeds anything
+stored without an embedding). Every job:
 - checks the model runtime (`gateway.healthy()`) and Postgres first; if either is down, it
   records a `missed` run (the worker retries later, and catches up on restart),
 - writes a runs row (trigger=schedule) with a one-line summary for the chat start-up notice,
@@ -30,7 +31,7 @@ from app.streaming.sinks import JsonlSink
 
 log = logging.getLogger(__name__)
 
-BUILTIN_JOBS = ("db_backup",)
+BUILTIN_JOBS = ("db_backup", "chat_memory")
 
 
 @dataclass
@@ -155,7 +156,45 @@ async def _builtin(app: AppServices, name: str) -> JobOutcome:
         status = "ok" if code == 0 else "error"
         await record(app, name, status, msg)
         return JobOutcome(name, status, msg)
+    if name == "chat_memory":
+        return await chat_memory_job(app)
     raise KeyError(name)
+
+
+async def chat_memory_job(app: AppServices) -> JobOutcome:
+    from app.memory.chat_store import ChatStore
+    from app.memory.sessions import summarize_sessions
+    from app.observability import langfuse as lf
+
+    reason = await preflight(app)
+    if reason:
+        await record(app, "chat_memory", "missed", reason)
+        return JobOutcome("chat_memory", "missed", reason)
+    store = ChatStore(app.persistence.engine, app.embedder, app.settings)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    callbacks = lf.run_callbacks()
+    config = {
+        "callbacks": callbacks,
+        "metadata": lf.trace_metadata(
+            app.settings, thread_id=f"job-chat_memory-{stamp}", intent="chat_memory", agents=[]
+        ),
+        "run_name": "chat_memory",
+    }
+    try:
+        out = await summarize_sessions(store, app.gateway, config=config)
+    except Exception as e:
+        msg = f"chat memory failed: {e.__class__.__name__}: {e}"
+        await record(app, "chat_memory", "error", msg)
+        return JobOutcome("chat_memory", "error", msg)
+    finally:
+        lf.flush()
+    msg = (
+        f"Summarized {len(out['summarized'])} chat session(s), embedded {out['embedded']} "
+        f"row(s)" + (f"; {len(out['failed'])} failed" if out["failed"] else "") + "."
+    )
+    status = "ok" if not out["failed"] or out["summarized"] else "error"
+    await record(app, "chat_memory", status, msg)
+    return JobOutcome("chat_memory", status, msg)
 
 
 def backup_db(s: Settings, secrets: Secrets) -> tuple[int, str]:

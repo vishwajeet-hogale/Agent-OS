@@ -236,6 +236,9 @@ def render_approval(console: Console, event_payload: dict, agent: str) -> None:
         note = event_payload.get("note")
         body = Text(str(shown.get("body", "")))
         parts: list[RenderableType] = [head, Text(""), body]
+        if past := info.get("past_chats"):
+            lines = "\n".join(f"  {p}" for p in past)
+            parts += [Text(""), Text(f"From past chats:\n{lines}", style="dim")]
         if note:
             parts += [Text(""), Text(note, style="yellow")]
         console.print(Panel(Group(*parts), title=f"{agent}: approve this email?", style="cyan"))

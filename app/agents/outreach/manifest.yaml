@@ -15,6 +15,7 @@ tools:
   - coldmail.render_template
   - coldmail.send_email
   - gmail.search_threads
+  - chats.search
 depends_on:
   resume_matcher: { resume_file: top_file }
 trigger: both

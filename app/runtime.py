@@ -53,8 +53,10 @@ async def run_graph(
     approvals: Any = None,
     graph_name: str | None = None,
     summarize: Any = None,
+    chat_store: Any = None,
 ) -> RunOutcome:
-    """Stream one run. `summarize(result)` turns an agent graph's `result` into the final text."""
+    """Stream one run. `summarize(result)` turns an agent graph's `result` into the final text.
+    With a `chat_store`, a finished chat turn is saved to long-term chat memory."""
     run_id = new_id()
     callbacks = lf.run_callbacks()
     config: dict[str, Any] = {
@@ -117,6 +119,7 @@ async def run_graph(
 
     final = "".join(adapter.final_text.values()) or None
     result = None
+    values: dict[str, Any] = {}
     if status == "ok" and getattr(graph, "checkpointer", None) is not None:
         try:
             values = (await graph.aget_state(config)).values
@@ -134,6 +137,15 @@ async def run_graph(
     if runs:
         summary = (final or error or "")[:500] or None
         await _safe(runs.finish(run_id, status=status, summary=summary, trace_id=trace_id))
+    if chat_store is not None and trigger == "chat" and status == "ok" and final:
+        user = turn_request(values, graph_input, resume)
+        if user:
+            intents = [i.get("intent") for i in values.get("intents") or [] if i.get("intent")]
+            await _safe(
+                chat_store.record_turn(
+                    thread_id=thread_id, run_id=run_id, user=user, assistant=final, intents=intents
+                )
+            )
     lf.flush()
     return RunOutcome(run_id, thread_id, status, final, interrupts, error, trace_id, result)
 
@@ -147,6 +159,15 @@ def request_text(graph_input: Any, resume: Any) -> str | None:
         if msgs and isinstance(getattr(msgs[-1], "content", None), str):
             return msgs[-1].content
     return None
+
+
+def turn_request(values: dict[str, Any], graph_input: Any, resume: Any) -> str | None:
+    """The whole user side of a finished turn: the message plus answers to follow-up questions."""
+    request = values.get("request") or request_text(graph_input, resume)
+    if not request:
+        return None
+    answers = [a for a in values.get("answers") or [] if isinstance(a, str) and a.strip()]
+    return "\n".join([request, *answers])
 
 
 async def _safe(coro: Any) -> None:

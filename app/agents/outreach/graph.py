@@ -276,8 +276,9 @@ def build_graph(ctx: AgentContext, checkpointer=None):
         if category not in cats:
             category = cats[0]
         personal = None
-        if step == "reach_out" and profile.get("facts"):
-            personal = await personal_line(profile, config)
+        notes = await chat_notes(contact, config)
+        if step == "reach_out" and (profile.get("facts") or notes):
+            personal = await personal_line(profile, notes, config)
         first, last = contact.get("first_name"), contact.get("last_name")
         if not first:
             first, last = split_name(contact["name"])
@@ -305,12 +306,52 @@ def build_graph(ctx: AgentContext, checkpointer=None):
                 "subject": rendered["subject"],
                 "body": rendered["body"],
                 "attachment_path": attachment,
+                "chat_notes": notes,
             }
         }
 
-    async def personal_line(profile: dict, config: RunnableConfig) -> str | None:
+    async def chat_notes(contact: dict, config: RunnableConfig) -> list[str]:
+        """What I said about this person in past chats (not outreach's own send reports).
+        A hit counts only if it names them: last name plus first name or company."""
+        if "chats.search" not in tools.allowed or not settings.chat_memory.enabled:
+            return []
+        first, last = contact.get("first_name"), contact.get("last_name")
+        if not first:
+            first, last = split_name(contact["name"])
+        if not last:
+            return []
+        company = contact.get("company") or ""
+        try:
+            hits = await tools.call(
+                "chats.search",
+                {
+                    "query": " ".join(x for x in (first, last, company) if x),
+                    "k": 6,
+                    "kind": "turn",
+                    "exclude_intents": ["cold_email"],
+                },
+                config=config,
+            )
+        except Exception:
+            return []
+        notes = []
+        for h in hits:
+            low = h["content"].lower()
+            names_them = last.lower() in low and (
+                (first and first.lower() in low) or (company and company.lower() in low)
+            )
+            if names_them:
+                user = h["content"].split("\nAssistant:", 1)[0].removeprefix("User: ")
+                notes.append(f"{h['at'][:10]}: {user[:300]}")
+        return notes[:3]
+
+    async def personal_line(profile: dict, notes: list[str], config: RunnableConfig) -> str | None:
         facts = "\n".join(f"- {f}" for f in profile.get("facts", [])[:3])
         who = ", ".join(x for x in (profile.get("title"), profile.get("company")) if x)
+        if notes:
+            facts += "\nWhat I said about them in past chats:\n" + "\n".join(
+                f"- {n}" for n in notes
+            )
         system = load_prompt(__file__, "personal_line.md")
         if block := skills_block(settings.paths.skills, NAME, f"personal line {who}"):
             system += "\n\n" + block
@@ -357,6 +398,7 @@ def build_graph(ctx: AgentContext, checkpointer=None):
                     "step": label,
                     "category": d["category"],
                     "thread_id": thread_id,
+                    "past_chats": d.get("chat_notes") or [],
                 },
                 note="DRY RUN: nothing will be sent" if settings.outreach.dry_run else None,
             )

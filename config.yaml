@@ -111,8 +111,20 @@ inbox:
 
 schedule:
   inbox_watcher: "0 8 * * *"
+  chat_memory: "45 22 * * *"      # summarize idle chat sessions, embed anything missed
   memory_curator: "0 23 * * *"
   db_backup: "30 3 * * *"
+
+chat_memory:                      # long-term memory of chat sessions (Postgres + pgvector IVF)
+  enabled: true                   # store every chat turn; /private in chat pauses it
+  max_turn_chars: 4000
+  exclude_intents: []             # e.g. [cold_email] to never store those turns
+  auto_recall: true               # general chat searches past chats for each message
+  recall_k: 4
+  min_similarity: 0.55            # nomic-embed-text cosine; keyword matches always count
+  recall_chars: 2400
+  session_idle_minutes: 60
+  session_min_turns: 2
 
 langfuse:
   enabled: true                   # also needs LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY in .env

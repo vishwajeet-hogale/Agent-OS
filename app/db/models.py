@@ -1,6 +1,6 @@
 """App tables (Alembic-managed). LangGraph's checkpointer and store manage their own tables.
 
-Migrations: 0001 runs, 0002 everything else.
+Migrations: 0001 runs, 0002 app tables, 0003 runs.request, 0004 chat_memory.
 """
 
 from __future__ import annotations
@@ -10,17 +10,21 @@ from datetime import UTC, datetime
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     JSON,
+    BigInteger,
+    Computed,
     Date,
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
     UniqueConstraint,
     func,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy import text as sql_text
+from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -171,5 +175,44 @@ class Idempotency(Base):
     status: Mapped[str] = mapped_column(String(16))  # pending | succeeded
     result_json: Mapped[dict | list | str | None] = mapped_column(JSONType)
     created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, server_default=func.now()
+    )
+
+
+class ChatMemory(Base):
+    """Long-term chat memory: one row per chat turn, plus one summary row per session.
+
+    `tsv` (generated) backs keyword search; `embedding` (nullable until embedded) backs vector
+    search through an ivfflat index that the store builds and resizes as rows grow.
+    """
+
+    __tablename__ = "chat_memory"
+    __table_args__ = (
+        Index("ix_chat_memory_tsv", "tsv", postgresql_using="gin"),
+        Index(
+            "ux_chat_memory_session",
+            "thread_id",
+            unique=True,
+            postgresql_where=sql_text("kind = 'session'"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    kind: Mapped[str] = mapped_column(String(16), index=True)  # turn | session
+    thread_id: Mapped[str] = mapped_column(String(64), index=True)
+    run_id: Mapped[str | None] = mapped_column(String(64), unique=True)
+    intents: Mapped[list | None] = mapped_column(JSONType)
+    user_text: Mapped[str | None] = mapped_column(Text)
+    assistant_text: Mapped[str | None] = mapped_column(Text)
+    content: Mapped[str] = mapped_column(Text)  # what is searched and shown
+    turns: Mapped[int | None] = mapped_column(Integer)  # session rows: turns summarized
+    tsv: Mapped[str | None] = mapped_column(
+        TSVECTOR, Computed("to_tsvector('english', content)", persisted=True)
+    )
+    embedding: Mapped[list[float] | None] = mapped_column(Vector(EMBED_DIM), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, server_default=func.now()
     )

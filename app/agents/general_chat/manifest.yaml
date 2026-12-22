@@ -1,10 +1,12 @@
 name: general_chat
-description: Answers general questions and conversation that no specialist agent handles
+description: Answers general questions and conversation that no specialist agent handles, and recalls past conversations
 intents: [general_chat]
 input_schema: GeneralChatInput
 output_schema: GeneralChatResult
-tools: []
+tools: [chats.search, chats.session]
 streams_answer: true
 examples:
   - "hi, how are you?"
   - "explain what pgvector is"
+  - "what did we talk about last week regarding my Stripe interview?"
+  - "remind me what I said about relocating"
