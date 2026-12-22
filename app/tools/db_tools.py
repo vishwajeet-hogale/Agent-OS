@@ -132,18 +132,23 @@ async def find_contacts(query: str, limit: int = 5) -> list[dict[str, Any]]:
     from sqlalchemy.ext.asyncio import AsyncSession
 
     q = f"%{query.strip().lower()}%"
+    conds = [
+        func.lower(Contact.name).like(q),
+        func.lower(Contact.email).like(q),
+        func.lower(Contact.company).like(q),
+    ]
+    # "saigokhale" / "saigokhale2002" (an email handle) -> "Sai Gokhale"
+    compact = re.sub(r"[^a-z]", "", query.lower())
+    if len(compact) >= 5 and "@" not in query:
+        squashed = func.regexp_replace(func.lower(Contact.name), "[^a-z]", "", "g")
+        conds.append(squashed.like(f"%{compact}%"))
     async with AsyncSession(engine()) as s:
         rows = (
             await s.execute(
                 select(Contact, Outreach)
                 .outerjoin(Outreach, Outreach.contact_id == Contact.id)
-                .where(
-                    or_(
-                        func.lower(Contact.name).like(q),
-                        func.lower(Contact.email).like(q),
-                        func.lower(Contact.company).like(q),
-                    )
-                )
+                .where(or_(*conds))
+                .order_by(Contact.email.is_(None), Contact.id)  # real contacts before stubs
                 .limit(limit)
             )
         ).all()

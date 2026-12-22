@@ -413,6 +413,67 @@ async def test_only_an_email_asks_for_the_name(fake_llm, gateway_factory, pg_eng
     assert ev.payload["display"]["contact"] == "Sam Lee (Beta)"
 
 
+async def test_handle_and_other_company_find_the_saved_contact(
+    fake_llm, gateway_factory, pg_engine, coldmail
+):
+    """Regression: 'mail saigokhale (Georgia Tech)' made a new contact instead of finding
+    Sai Gokhale (AMD), then crashed on the email that contact already had."""
+    from sqlalchemy import text
+
+    from app.tools.db_tools import upsert_contact
+
+    fake_llm.handler = handler
+    gw = gateway_factory()
+    graph = outreach_graph(gw, pg_engine, dry_run=True)
+    saved = await upsert_contact(
+        {"name": "Sai Gokhale", "company": "AMD", "title": "Intern", "email": "sg@gatech.edu"}
+    )
+    _, events = await run(
+        graph, gw, pg_engine, "s1", {"contact": "saigokhale2002", "company": "Georgia Tech"}
+    )
+    (q,) = [e for e in events if isinstance(e, ApprovalNeeded)]
+    assert (
+        "Is it one of these?" in q.payload["question"]
+        and "Sai Gokhale (AMD" in (q.payload["question"])
+    )
+    _, events = await run(graph, gw, pg_engine, "s1", resume="1")
+    ev = await first_approval(events)
+    assert ev.payload["tool_args"]["to"] == "sg@gatech.edu"
+    async with pg_engine.connect() as c:
+        assert (await c.execute(text("SELECT count(*) FROM contacts"))).scalar() == 1
+    assert saved["contact"]["id"]
+
+
+async def test_email_of_a_saved_contact_switches_to_it(
+    fake_llm, gateway_factory, pg_engine, coldmail
+):
+    """A contact without email + an email someone else already has = the same person."""
+    from app.tools.db_tools import upsert_contact
+
+    fake_llm.handler = handler
+    gw = gateway_factory()
+    graph = outreach_graph(gw, pg_engine, dry_run=True)
+    await upsert_contact(
+        {"name": "Sai Gokhale", "company": "AMD", "title": "Intern", "email": "sg@gatech.edu"}
+    )
+    stub = await upsert_contact({"name": "S Gokhale", "company": "Georgia Tech"})
+    _, events = await run(graph, gw, pg_engine, "s2", {"contact_id": stub["contact"]["id"]})
+    (q,) = [e for e in events if isinstance(e, ApprovalNeeded)]
+    assert "email address" in q.payload["question"]
+    out, events = await run(graph, gw, pg_engine, "s2", resume="mailto:sg@gatech.edu")
+    assert out.status == "interrupted"  # no IntegrityError
+    ev = await first_approval(events)
+    assert ev.payload["tool_args"]["to"] == "sg@gatech.edu"
+    assert ev.payload["display"]["contact"] == "Sai Gokhale (AMD)"
+
+
+def test_my_instruction_is_not_a_fact():
+    from app.agents.outreach.graph import is_command
+
+    assert is_command("Let's mail sgokhale gatech") and is_command("email him about roles")
+    assert not is_command("leads the perception team; we met at CVPR")
+
+
 async def test_no_invented_personal_line_and_no_blank_template(
     fake_llm, gateway_factory, pg_engine, coldmail, monkeypatch
 ):
@@ -503,6 +564,50 @@ def test_apply_edits_adding_and_deleting_lines():
     # deleting a whole bullet removes its line, not just its text
     out, _, _ = apply_edits(body, [Edit(find="3. Prompts", replace="")])
     assert out == body.replace("\t3. Prompts\n", "")
+
+
+def test_edit_is_checked_against_my_words():
+    """Regression: 'closed source models remove it' deleted a different sentence."""
+    from app.agents.outreach.graph import Edit, apply_edits, check_revision, focus_phrase
+
+    body = (
+        "Dear Sam,\n\nI'm in my final semester. I'm exploring ML roles.\n\n"
+        "\t4. Benchmarking open-source and closed-source models across agents.\n\nBest,\nV"
+    )
+    ins = "closed source models remove it"
+    focus = focus_phrase(ins, body)
+    assert focus == "closed source models"
+    assert focus_phrase("mention my Bosch work", body) is None  # adding, not editing
+    assert focus_phrase("make it shorter", body) is None
+
+    wrong = Edit(find="I'm in my final semester.", replace="")
+    after, applied, _ = apply_edits(body, [wrong])
+    assert "does not contain" in check_revision(body, after, applied, focus, True)
+
+    kept = Edit(
+        find="Benchmarking open-source and closed-source models across agents.",
+        replace="Benchmarking closed-source models across agents.",
+    )
+    after, applied, _ = apply_edits(body, [kept])
+    assert "still there" in check_revision(body, after, applied, focus, True)
+
+    right = Edit(
+        find="Benchmarking open-source and closed-source models across agents.",
+        replace="Benchmarking open-source models across agents.",
+    )
+    after, applied, _ = apply_edits(body, [right])
+    assert check_revision(body, after, applied, focus, True) == ""
+
+
+def test_remove_phrase_in_code():
+    from app.agents.outreach.graph import remove_phrase
+
+    body = "\t4. Benchmarking open-source and closed-source models across agents.\n\nBest"
+    assert remove_phrase(body, "closed source models") == (
+        "4. Benchmarking open-source models across agents.\n\nBest"
+    )
+    assert "Benchmarking closed-source models" in remove_phrase(body, "open source")
+    assert remove_phrase("I'm in my final semester of the MS.", "final semester") is None
 
 
 def test_revision_note():

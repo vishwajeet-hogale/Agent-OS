@@ -234,7 +234,7 @@ def build_graph(ctx: AgentContext, checkpointer=None):
     def chat_profile(inp: OutreachInput) -> dict:
         """What I said in chat about the person, in the same shape as a parsed profile."""
         out: dict = {}
-        if inp.about:
+        if inp.about and not is_command(inp.about):
             out["facts"] = [inp.about.strip()[:400]]
         if inp.title:
             out["title"] = inp.title
@@ -250,27 +250,42 @@ def build_graph(ctx: AgentContext, checkpointer=None):
             matches = await tools.call("contacts.find", {"query": q, "limit": 5}, config=config)
             if matches:
                 break
-        if matches and inp.company:  # same name at another company = a different person
+        unsure = False
+        if matches and inp.company:  # a different company may be a different person: ask
             key = inp.company.strip().lower()
             same = [m for m in matches if key in (m["contact"].get("company") or "").lower()]
-            matches = same
+            matches, unsure = (same, False) if same else (matches, True)
         if not matches:
             return await new_contact(query, inp, config)
         pick = matches[0]
-        if len(matches) > 1:
+        if len(matches) > 1 or unsure:
             listing = "\n".join(
                 f"{i}. {m['contact']['name']} ({m['contact'].get('company') or '?'}, "
+                f"{m['contact'].get('email') or 'no email'}, "
                 f"{(m['outreach'] or {}).get('status', 'new')})"
                 for i, m in enumerate(matches, 1)
             )
-            answer = str(
-                interrupt({"kind": "question", "question": f"Which one?\n{listing}"})
-            ).strip()
+            question = (
+                f"Is it one of these?\n{listing}\n0. No, someone new"
+                if unsure
+                else f"Which one?\n{listing}"
+            )
+            answer = str(interrupt({"kind": "question", "question": question})).strip()
+            if unsure and answer == "0":
+                return await new_contact(query, inp, config)
             idx = int(answer) - 1 if answer.isdigit() else -1
             if not 0 <= idx < len(matches):
                 return {"skip_reason": "no contact picked"}
             pick = matches[idx]
         return {"contact": pick["contact"], "outreach": pick["outreach"] or {}}
+
+    async def by_email(email: str, config: RunnableConfig) -> dict | None:
+        """The contact that already has this exact email, if any."""
+        hits = await tools.call("contacts.find", {"query": email, "limit": 5}, config=config)
+        return next(
+            (h for h in hits if (h["contact"].get("email") or "").lower() == email.lower()),
+            None,
+        )
 
     async def new_contact(query: str, inp: OutreachInput, config: RunnableConfig) -> dict:
         """Someone not in my contacts and no profile: add them from what I said in chat."""
@@ -287,6 +302,23 @@ def build_graph(ctx: AgentContext, checkpointer=None):
             ).strip()
             if not name:
                 return {"skip_reason": "no name given"}
+        email = inp.email  # regex-extracted from my words; never model-written
+        if not email:
+            answer = str(
+                interrupt(
+                    {
+                        "kind": "question",
+                        "question": f"{name} isn't in my contacts. What's their email "
+                        "address? (leave empty to stop)",
+                    }
+                )
+            )
+            m = EMAIL_RE.search(answer)
+            if not m:
+                return {"skip_reason": "no email address given"}
+            email = m.group(0).lower()
+        if known := await by_email(email, config):  # it's someone I already have
+            return {"contact": known["contact"], "outreach": known["outreach"] or {}}
         first, last = split_name(name)
         fields = {
             "name": name,
@@ -294,9 +326,10 @@ def build_graph(ctx: AgentContext, checkpointer=None):
             "last_name": last,
             "company": inp.company,
             "title": inp.title,
-            "email": inp.email,  # regex-extracted from my words; never model-written
+            "email": email,
         }
-        parsed = {"source": "chat", **({"about": inp.about} if inp.about else {})}
+        about = inp.about if inp.about and not is_command(inp.about) else None
+        parsed = {"source": "chat", **({"about": about} if about else {})}
         up = await tools.call(
             "contacts.upsert", {"fields": fields, "parsed": parsed}, config=config
         )
@@ -412,15 +445,21 @@ def build_graph(ctx: AgentContext, checkpointer=None):
         m = EMAIL_RE.search(answer)
         if not m:
             return {"skip_reason": "no email address given"}
+        email = m.group(0).lower()
+        if known := await by_email(email, config):
+            # same person saved twice: use the one that has the email and its history
+            return {"contact": known["contact"], "outreach": known["outreach"] or {}, "step": ""}
         up = await tools.call(
             "contacts.upsert",
-            {"fields": {"email": m.group(0).lower()}, "contact_id": contact["id"]},
+            {"fields": {"email": email}, "contact_id": contact["id"]},
             config=config,
         )
         return {"contact": up["contact"]}
 
     def after_email(state: State) -> str:
-        return "finish" if state.get("skip_reason") else "ensure_details"
+        if state.get("skip_reason"):
+            return "finish"
+        return "decide" if not state.get("step") else "ensure_details"  # switched contact
 
     async def ensure_details(state: State, config: RunnableConfig) -> dict:
         """The templates say "your work as <title> at <company>": ask for missing ones."""
@@ -627,35 +666,47 @@ def build_graph(ctx: AgentContext, checkpointer=None):
         )
 
     async def revise(state: State, config: RunnableConfig) -> dict:
-        """Rewrite the draft as I asked, then show me the approval card again."""
+        """Edit the draft as I asked (the rest stays as is), then show me the card again."""
         d, profile = dict(state["draft"]), state.get("profile") or {}
         instruction = (state.get("decision") or {}).get("instruction") or ""
         facts = "\n".join(f"- {f}" for f in profile.get("facts", [])[:5]) or "(none)"
         system = load_prompt(__file__, "revise.md")
         if block := skills_block(settings.paths.skills, NAME, f"revise email {instruction}"):
             system += "\n\n" + block
-        msgs = [
-            SystemMessage(content=system),
-            HumanMessage(
-                content=(
-                    f"Profile facts about the recipient:\n{facts}\n\n"
-                    f"Current subject: {d['subject']}\n\nCurrent body:\n{d['body']}\n\n"
-                    f"My instruction: {instruction}"
-                )
-            ),
-        ]
+        focus = focus_phrase(instruction, d["body"])
+        removing = is_removal(instruction)
+        request = revise_request(d["body"], d["subject"], facts, instruction, focus)
         cfg = config if settings.langfuse.trace_drafts else without_tracing(config)
         d.pop("revision_note", None)
-        try:
-            out = await structured(
-                ctx.gateway, Revision, msgs, node="outreach_revise", config=cfg, thinking=False
+        result, problem = None, ""
+        for _ in range(2):  # one retry, told what was wrong
+            content = request + (f"\n\nYour last answer was wrong: {problem}" if problem else "")
+            msgs = [SystemMessage(content=system), HumanMessage(content=content)]
+            try:
+                out = await structured(
+                    ctx.gateway, Revision, msgs, node="outreach_revise", config=cfg, thinking=False
+                )
+            except StructuredOutputError:
+                problem = "it was not valid JSON."
+                continue
+            body, applied, missed = apply_edits(
+                d["body"], out.edits, add_only=is_addition(instruction)
             )
-        except StructuredOutputError:
+            problem = check_revision(d["body"], body, applied, focus, removing)
+            if not problem:
+                result = (out, body, applied, missed)
+                break
+            log.info("revision rejected: %s", problem)
+        if result is None and focus and removing and (body := remove_phrase(d["body"], focus)):
+            applied = [focus]
+            result = (Revision(), body, applied, [])
+        if result is None:
             d["revision_note"] = (
-                "Couldn't work out that change; nothing changed. Rephrase or [e]dit."
+                f"Couldn't make that change{f' to {focus!r}' if focus else ''}; nothing "
+                "changed. Rephrase (quote the words) or [e]dit."
             )
             return {"draft": d, "revisions": state.get("revisions", 0) + 1, "decision": {}}
-        body, applied, missed = apply_edits(d["body"], out.edits, add_only=is_addition(instruction))
+        out, body, applied, missed = result
         subject = (out.subject or "").strip()
         subject_changed = bool(subject) and subject != d["subject"]
         d["body"] = body
@@ -763,7 +814,7 @@ def build_graph(ctx: AgentContext, checkpointer=None):
     g.add_edge(START, "resolve")
     g.add_edge("resolve", "decide")
     g.add_conditional_edges("decide", after_decide, ["finish", "ensure_email"])
-    g.add_conditional_edges("ensure_email", after_email, ["finish", "ensure_details"])
+    g.add_conditional_edges("ensure_email", after_email, ["finish", "decide", "ensure_details"])
     g.add_conditional_edges("ensure_details", after_details, ["finish", "draft"])
     g.add_conditional_edges("draft", after_draft, ["finish", "approve"])
     g.add_conditional_edges("approve", after_approve, ["send", "revise", "finish"])
@@ -797,6 +848,18 @@ def summarize(result: dict) -> str:
     if r.action == "skipped":
         return f"Nothing to send to {who}: {r.reason}."
     return f"Sending to {who} failed: {r.reason}"
+
+
+COMMAND_RE = re.compile(
+    r"^\W*(?:let'?s|please|can you|could you|i want to|i'd like to)?\s*"
+    r"(?:e-?mail|mail|message|write to|reach out|contact|send|follow up)\b",
+    re.I,
+)
+
+
+def is_command(text: str) -> bool:
+    """'Let's mail sgokhale gatech' is my instruction, not a fact about the person."""
+    return bool(COMMAND_RE.match(text.strip()))
 
 
 # ---- revising a draft by targeted edits ----------------------------------------------------
@@ -869,7 +932,7 @@ def apply_edits(
 ) -> tuple[str, list[str], list[str]]:
     """Apply find/replace edits; text I didn't ask to change stays byte-for-byte the same.
     `add_only`: I asked to add something, so a replacement never drops the text it targets.
-    Returns (new body, applied finds, finds that couldn't be placed)."""
+    Returns (new body, the original text of each changed part, finds that couldn't be placed)."""
     applied: list[str] = []
     missed: list[str] = []
     for e in edits:
@@ -896,10 +959,125 @@ def apply_edits(
                 end += 1
             elif start > 0 and body[start - 1] == " ":
                 start -= 1
+        applied.append(body[start:end].strip())
         body = body[:start] + repl + body[end:]
-        applied.append(find)
     body = re.sub(r"\n{3,}", "\n\n", body).strip()
     return body, applied, missed
+
+
+# words in my instruction that say *how* to change, not *what* to change
+_EDIT_WORDS = """a an the it its this that these those my me i please can you could just also and or
+    to of in on at for with from about as by be is are was remove delete drop cut omit strip
+    take out get rid change make rewrite reword replace say instead add include mention
+    put move keep part line sentence bullet point word words phrase bit email draft mail
+    subject body more less much shorter longer"""
+EDIT_WORDS = set(_EDIT_WORDS.split())
+ADDING_RE = re.compile(r"\b(?:add|include|mention|append|insert|talk about)\b", re.I)
+REMOVE_RE = re.compile(r"\b(?:remove|delete|drop|omit|strip|cut|get rid of|take out)\b", re.I)
+
+
+def is_removal(instruction: str) -> bool:
+    return bool(REMOVE_RE.search(instruction))
+
+
+def _flat(text: str) -> str:
+    """Lowercase words only: 'closed-source Models.' -> 'closed source models'."""
+    return " ".join(re.findall(r"[a-z0-9]+", _norm(text)))
+
+
+def focus_phrase(instruction: str, body: str) -> str | None:
+    """The longest run of my instruction's words that is also in the draft
+    ('closed source models remove it' -> 'closed source models'), if any."""
+    if ADDING_RE.search(instruction) and not is_removal(instruction):
+        return None  # words I want added are not the text to edit
+    words = _flat(instruction).split()
+    flat_body = f" {_flat(body)} "
+    for n in range(min(len(words), 8), 0, -1):
+        for i in range(len(words) - n + 1):
+            gram = words[i : i + n]
+            if gram[0] in EDIT_WORDS or gram[-1] in EDIT_WORDS:
+                continue
+            if n == 1 and len(gram[0]) < 4:
+                continue
+            phrase = " ".join(gram)
+            if f" {phrase} " in flat_body:
+                return phrase
+    return None
+
+
+def focus_sentences(body: str, focus: str) -> list[str]:
+    return [
+        body[a:b].strip()
+        for a, b in _sentence_spans(body)
+        if f" {focus} " in f" {_flat(body[a:b])} "
+    ]
+
+
+def revise_request(body: str, subject: str, facts: str, instruction: str, focus: str | None) -> str:
+    text = (
+        f"Profile facts about the recipient:\n{facts}\n\n"
+        f"Current subject: {subject}\n\nCurrent body:\n{body}\n\n"
+        f"My instruction: {instruction}"
+    )
+    if focus and (where := focus_sentences(body, focus)):
+        lines = "\n".join(f"- {w}" for w in where[:3])
+        text += (
+            f'\n\nMy instruction is about the words "{focus}" in:\n{lines}\n'
+            'Edit only that text. Copy it into "find" exactly.'
+        )
+        if is_removal(instruction):
+            text += f' The new text must not contain "{focus}"; keep the rest of the sentence.'
+    return text
+
+
+def check_revision(
+    before: str, after: str, applied: list[str], focus: str | None, removing: bool
+) -> str:
+    """Why an edit is not what I asked for ('' = fine). Checked in code: a small model often
+    edits the wrong sentence or removes the wrong words."""
+    if not focus:
+        return ""
+    if not applied:
+        return f'you changed nothing; "find" must be copied from the text that has "{focus}".'
+    if not any(f" {focus} " in f" {_flat(a)} " for a in applied):
+        return f'you edited text that does not contain "{focus}".'
+    if removing and f" {_flat(after)} ".count(f" {focus} ") >= f" {_flat(before)} ".count(
+        f" {focus} "
+    ):
+        return f'"{focus}" is still there; remove those words.'
+    return ""
+
+
+def remove_phrase(body: str, focus: str) -> str | None:
+    """Remove `focus` in code when that is clearly safe: one item of an 'A and B' list
+    ('open-source and closed-source models' -> 'open-source models'), or a whole sentence
+    or bullet. Anything else is left to me (None)."""
+    words = focus.split()
+    pattern = re.compile(r"\b" + r"[\s\-]+".join(map(re.escape, words)) + r"\b", re.I)
+    found = list(pattern.finditer(body))
+    if len(found) != 1:
+        return None
+    start, end = found[0].span()
+    before, after = body[:start], body[end:]
+    if m := re.search(r"[\w-]+(,?\s+(?:and|or)\s+|,\s+)$", before):  # "A and <focus>"
+        cut_start = start - len(m.group(1))
+        if len(words) > 1:  # "A and B-adj noun": keep the shared noun
+            last = re.search(r"[\s\-]+(\S+)$", body[start:end])
+            cut_end = end - len(last.group(0)) if last else end
+            out = body[:cut_start] + body[cut_end:]
+        else:
+            out = body[:cut_start] + after
+    elif m := re.match(r",?\s+(?:and|or)\s+[\w-]+", after):  # "<focus> and A"
+        out = before + after[len(m.group(0)) - len(m.group(0).split()[-1]) :]
+    else:
+        span = next(((a, b) for a, b in _sentence_spans(body) if a <= start and end <= b), None)
+        if not span or _flat(body[span[0] : span[1]]) != focus:
+            return None  # part of a sentence: a cut could break the grammar
+        out, _, _ = apply_edits(body, [Edit(find=body[span[0] : span[1]], replace="")])
+    out = re.sub(r"\n{3,}", "\n\n", out).strip()
+    if out == body or f" {focus} " in f" {_flat(out)} ":
+        return None
+    return out
 
 
 def revision_note(applied: int, missed: list[str], subject_changed: bool) -> str:
