@@ -71,7 +71,15 @@ async def run_graph(
     status, error = "ok", None
 
     if runs:
-        await _safe(runs.start(run_id=run_id, thread_id=thread_id, intent=intent, trigger=trigger))
+        await _safe(
+            runs.start(
+                run_id=run_id,
+                thread_id=thread_id,
+                intent=intent,
+                trigger=trigger,
+                request=request_text(graph_input, resume),
+            )
+        )
 
     async def emit(event: Event) -> None:
         if isinstance(event, ApprovalNeeded):
@@ -128,6 +136,17 @@ async def run_graph(
         await _safe(runs.finish(run_id, status=status, summary=summary, trace_id=trace_id))
     lf.flush()
     return RunOutcome(run_id, thread_id, status, final, interrupts, error, trace_id, result)
+
+
+def request_text(graph_input: Any, resume: Any) -> str | None:
+    """The user's words for this run: the chat message, or a typed answer to a question."""
+    if isinstance(resume, str):
+        return resume
+    if isinstance(graph_input, dict):
+        msgs = graph_input.get("messages") or []
+        if msgs and isinstance(getattr(msgs[-1], "content", None), str):
+            return msgs[-1].content
+    return None
 
 
 async def _safe(coro: Any) -> None:

@@ -43,7 +43,15 @@ class RunsRepo:
     def __init__(self, engine: AsyncEngine) -> None:
         self._session = async_sessionmaker(engine, expire_on_commit=False)
 
-    async def start(self, *, run_id: str, thread_id: str, intent: str | None, trigger: str):
+    async def start(
+        self,
+        *,
+        run_id: str,
+        thread_id: str,
+        intent: str | None,
+        trigger: str,
+        request: str | None = None,
+    ):
         async with self._session() as s, s.begin():
             s.add(
                 Run(
@@ -52,6 +60,7 @@ class RunsRepo:
                     intent=intent,
                     trigger=trigger,
                     status="running",
+                    request=request[:2000] if request else None,
                 )
             )
 

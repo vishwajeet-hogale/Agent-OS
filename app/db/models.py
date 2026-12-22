@@ -41,6 +41,7 @@ class Run(Base):
     trigger: Mapped[str] = mapped_column(String(16))  # chat | schedule
     status: Mapped[str] = mapped_column(String(16))  # running | ok | error | interrupted
     summary: Mapped[str | None] = mapped_column(Text)
+    request: Mapped[str | None] = mapped_column(Text)  # the user's message (chat runs)
     langfuse_trace_id: Mapped[str | None] = mapped_column(String(64))
     started_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, server_default=func.now()
