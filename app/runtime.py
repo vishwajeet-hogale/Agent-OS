@@ -30,6 +30,7 @@ class RunOutcome:
     interrupts: list[ApprovalNeeded] = field(default_factory=list)
     error: str | None = None
     trace_id: str | None = None
+    result: dict | None = None  # an agent graph's `result` state
 
 
 def new_id() -> str:
@@ -51,7 +52,9 @@ async def run_graph(
     agents: list[str] | None = None,
     approvals: Any = None,
     graph_name: str | None = None,
+    summarize: Any = None,
 ) -> RunOutcome:
+    """Stream one run. `summarize(result)` turns an agent graph's `result` into the final text."""
     run_id = new_id()
     callbacks = lf.run_callbacks()
     config: dict[str, Any] = {
@@ -105,10 +108,14 @@ async def run_graph(
         await sink.handle(Error(run_id=run_id, agent=root_agent, message=error))
 
     final = "".join(adapter.final_text.values()) or None
+    result = None
     if status == "ok" and getattr(graph, "checkpointer", None) is not None:
         try:
             values = (await graph.aget_state(config)).values
             final = values.get("final") or final
+            result = values.get("result")
+            if summarize is not None and result and not values.get("final"):
+                final = summarize(result)
         except Exception:
             log.exception("could not read final state")
     duration = int((time.monotonic() - started) * 1000)
@@ -120,7 +127,7 @@ async def run_graph(
         summary = (final or error or "")[:500] or None
         await _safe(runs.finish(run_id, status=status, summary=summary, trace_id=trace_id))
     lf.flush()
-    return RunOutcome(run_id, thread_id, status, final, interrupts, error, trace_id)
+    return RunOutcome(run_id, thread_id, status, final, interrupts, error, trace_id, result)
 
 
 async def _safe(coro: Any) -> None:

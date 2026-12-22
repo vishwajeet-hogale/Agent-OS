@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import Protocol
 
+from app.observability.redact import mask_data
 from app.streaming.events import Event, Thinking, Token
 
 
@@ -78,9 +79,19 @@ class JsonlSink:
         self._last = None
 
     def _write(self, obj: dict) -> None:
-        self._fh.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        # logs never hold drafts, email text or tokens (approval payloads carry the draft)
+        obj = mask_data(obj, drafts=True)
+        self._fh.write(json.dumps(obj, ensure_ascii=False, default=str) + "\n")
         self._fh.flush()
 
     async def close(self) -> None:
         self._flush_streams()
         self._fh.close()
+
+    def __enter__(self) -> JsonlSink:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        if not self._fh.closed:
+            self._flush_streams()
+            self._fh.close()
