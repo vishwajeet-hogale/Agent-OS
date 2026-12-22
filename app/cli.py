@@ -458,6 +458,77 @@ def import_interviews(
         console.print("Scores are computed in your next interview report (ask in `agent-os chat`).")
 
 
+@app.command("eval")
+def eval_cmd(
+    name: str = typer.Argument(..., help="intent | inbox_classify | resume_matcher"),
+    limit: int | None = typer.Option(None, help="only the first N items"),
+    show: bool = typer.Option(False, help="print every item, not just the misses"),
+) -> None:
+    """Run an eval dataset through the real code path; prints accuracy, scores in Langfuse."""
+    from rich.markup import escape
+    from rich.table import Table
+
+    from app.bootstrap import open_app
+    from app.evals import NAMES, run_eval
+
+    if name not in NAMES:
+        console.print(f"[red]unknown eval {name!r}[/]; have: {', '.join(NAMES)}")
+        raise typer.Exit(1)
+    settings, secrets = _settings(), get_secrets()
+
+    async def go():
+        async with open_app(settings, secrets, with_mcp=False) as svc:
+            return await run_eval(svc, name, limit=limit)
+
+    rep = asyncio.run(go())
+    table = Table(title=f"eval {name}: {rep.accuracy:.0%} of {len(rep.items)}")
+    for col in ("ok", "input", "expected", "got", "s"):
+        table.add_column(col)
+    for i in rep.items:
+        if show or not i.correct:
+            table.add_row(
+                "✓" if i.correct else "✗",
+                escape(i.input[:60]),
+                escape(str(i.expected)[:40]),
+                escape(str(i.got)[:40]),
+                f"{i.seconds}",
+            )
+    console.print(table)
+    if name == "intent":
+        console.print(
+            f"primary intent right: {rep.extra_rate('primary_correct'):.0%} · "
+            f"asked to confirm: {rep.extra_rate('asked_to_confirm'):.0%}"
+        )
+    if name == "resume_matcher":
+        console.print(f"acceptable variant in top 3: {rep.extra_rate('top3'):.0%}")
+    console.print(f"[dim]model {settings.llm.profile.model} · Langfuse session {rep.session}[/]")
+
+
+@app.command()
+def golive() -> None:
+    """Check everything that must be true before setting outreach.dry_run to false."""
+    from rich.markup import escape
+
+    from app.bootstrap import open_app
+    from app.golive import run_checks
+
+    settings, secrets = _settings(), get_secrets()
+
+    async def go():
+        async with open_app(settings, secrets) as svc:
+            return await run_checks(svc)
+
+    checks = asyncio.run(go())
+    for c in checks:
+        mark = "[green]✓[/]" if c.ok else ("[red]✗[/]" if c.required else "[yellow]![/]")
+        console.print(f"{mark} {c.name:<26} {escape(c.detail)}")
+    failed = [c.name for c in checks if c.required and not c.ok]
+    if failed:
+        console.print(f"[red]Not ready to go live:[/] fix {', '.join(failed)}. See GO_LIVE.md.")
+        raise typer.Exit(1)
+    console.print("[green]Required checks pass.[/] Finish the manual steps in GO_LIVE.md.")
+
+
 @gmail_app.command("auth")
 def gmail_auth() -> None:
     """Sign in once in the browser; stores a gmail.readonly refresh token at GMAIL_TOKEN_PATH."""
