@@ -7,6 +7,7 @@ mail MCP server, and is a dry run while `outreach.dry_run` is true.
 
 from __future__ import annotations
 
+import logging
 import re
 from datetime import UTC, datetime
 from pathlib import Path
@@ -27,6 +28,8 @@ from app.prompts import load_prompt
 from app.registry.tools import REGISTRY, ToolRejected
 from app.skills.loader import skills_block
 from app.tools.db_tools import next_follow_up
+
+log = logging.getLogger(__name__)
 
 NAME = "outreach"
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -80,6 +83,63 @@ def decide_step(
         if due_at > now:
             return None, f"next follow-up is not due until {due_at.date().isoformat()}"
     return step, ""
+
+
+GENERIC = frozenset(
+    [
+        "your",
+        "their",
+        "about",
+        "work",
+        "team",
+        "caught",
+        "attention",
+        "really",
+        "great",
+        "recent",
+        "recently",
+        "would",
+        "love",
+        "interested",
+        "impressed",
+        "noticed",
+        "company",
+        "role",
+        "working",
+        "building",
+        "seeing",
+        "reading",
+    ]
+)
+
+
+def _words(text: str) -> set[str]:
+    return {w[:6] for w in re.findall(r"[a-z]{4,}", text.lower()) if w not in GENERIC}
+
+
+def grounded(line: str, sources: list[str]) -> bool:
+    """A personal line must share a specific word with the facts it was written from."""
+    return bool(_words(line) & _words(" ".join(sources)))
+
+
+def template_blanks(text: str) -> str | None:
+    """Spots of an empty field in a rendered template, e.g. 'as  at .' or 'at ,'."""
+    m = re.search(r"\b(?:as|at|from|with)\s+(?:at\b|[.,;:!?])|\b(?:as|at)\s*$", text, re.M)
+    return m.group(0).strip() if m else None
+
+
+def parse_role(answer: str) -> tuple[str | None, str | None]:
+    """'Senior ML Engineer at Acme' -> (title, company); 'Acme' alone -> (None, 'Acme')."""
+    a = answer.strip().strip(".")
+    if not a:
+        return None, None
+    if " at " in a:
+        title, company = a.rsplit(" at ", 1)
+        return title.strip(" ,") or None, company.strip(" ,") or None
+    if "," in a:
+        title, company = a.split(",", 1)
+        return title.strip() or None, company.strip() or None
+    return None, a
 
 
 EMAIL_LIKE = re.compile(r"[^@\s]+@[^@\s]+\.[A-Za-z]{2,}")
@@ -353,7 +413,40 @@ def build_graph(ctx: AgentContext, checkpointer=None):
         return {"contact": up["contact"]}
 
     def after_email(state: State) -> str:
+        return "finish" if state.get("skip_reason") else "ensure_details"
+
+    async def ensure_details(state: State, config: RunnableConfig) -> dict:
+        """The templates say "your work as <title> at <company>": ask for missing ones."""
+        contact = state["contact"]
+        if state.get("step") != "reach_out" or (contact.get("title") and contact.get("company")):
+            return {}  # follow-up templates do not use them; render is still checked for blanks
+        answer = str(
+            interrupt(
+                {
+                    "kind": "question",
+                    "question": f"What is {contact['name']}'s role and company? The email says "
+                    '"your work as <role> at <company>". e.g. "Senior ML Engineer at Acme" '
+                    "(leave empty to stop)",
+                }
+            )
+        ).strip()
+        title, company = parse_role(answer)
+        title = contact.get("title") or title
+        company = contact.get("company") or company
+        if not (title and company):
+            return {"skip_reason": "the email needs their role and company"}
+        up = await tools.call(
+            "contacts.upsert",
+            {"fields": {"title": title, "company": company}, "contact_id": contact["id"]},
+            config=config,
+        )
+        return {"contact": up["contact"]}
+
+    def after_details(state: State) -> str:
         return "finish" if state.get("skip_reason") else "draft"
+
+    def after_draft(state: State) -> str:
+        return "finish" if state.get("skip_reason") else "approve"
 
     async def draft(state: State, config: RunnableConfig) -> dict:
         contact, step = state["contact"], state["step"]
@@ -367,7 +460,9 @@ def build_graph(ctx: AgentContext, checkpointer=None):
             category = cats[0]
         personal = None
         notes = await chat_notes(contact, config)
-        if step == "reach_out" and (profile.get("facts") or notes):
+        # only real facts (LinkedIn profile, or what I said about them) start a personal line;
+        # past-chat notes can enrich it but never trigger it
+        if step == "reach_out" and profile.get("facts"):
             personal = await personal_line(profile, notes, config)
         first, last = contact.get("first_name"), contact.get("last_name")
         if not first:
@@ -390,6 +485,8 @@ def build_graph(ctx: AgentContext, checkpointer=None):
         )
         resume_file = OutreachInput.model_validate(state["input"]).resume_file
         attachment = resume_file or rendered.get("attachment_path")
+        if blanks := template_blanks(rendered["subject"] + "\n" + rendered["body"]):
+            return {"skip_reason": f"the template has empty fields ({blanks}); add the details"}
         return {
             "draft": {
                 "category": category,
@@ -459,6 +556,9 @@ def build_graph(ctx: AgentContext, checkpointer=None):
         )
         line = str(msg.content).strip().strip('"').strip()
         line = line.splitlines()[0].strip() if line else ""
+        if line and not grounded(line, [*profile.get("facts", []), *notes]):
+            log.info("personal line dropped: not supported by the facts")
+            return None
         return line or None
 
     # ----- approval & send --------------------------------------------------------------
@@ -627,6 +727,7 @@ def build_graph(ctx: AgentContext, checkpointer=None):
         ("resolve", resolve),
         ("decide", decide),
         ("ensure_email", ensure_email),
+        ("ensure_details", ensure_details),
         ("draft", draft),
         ("approve", approve),
         ("revise", revise),
@@ -637,8 +738,9 @@ def build_graph(ctx: AgentContext, checkpointer=None):
     g.add_edge(START, "resolve")
     g.add_edge("resolve", "decide")
     g.add_conditional_edges("decide", after_decide, ["finish", "ensure_email"])
-    g.add_conditional_edges("ensure_email", after_email, ["finish", "draft"])
-    g.add_edge("draft", "approve")
+    g.add_conditional_edges("ensure_email", after_email, ["finish", "ensure_details"])
+    g.add_conditional_edges("ensure_details", after_details, ["finish", "draft"])
+    g.add_conditional_edges("draft", after_draft, ["finish", "approve"])
     g.add_conditional_edges("approve", after_approve, ["send", "revise", "finish"])
     g.add_edge("revise", "approve")
     g.add_edge("send", "finish")

@@ -377,6 +377,7 @@ async def test_new_person_from_chat_without_profile(fake_llm, gateway_factory, p
     inp = {
         "contact": "Jane Doe",
         "company": "Acme",
+        "title": "Perception Lead",
         "email": "jane@acme.com",
         "about": "leads the perception team; we met at CVPR",
         "template": "computer vision",
@@ -402,9 +403,38 @@ async def test_only_an_email_asks_for_the_name(fake_llm, gateway_factory, pg_eng
     (q,) = [e for e in events if isinstance(e, ApprovalNeeded)]
     assert q.kind == "question" and "full name" in q.payload["question"]
     _, events = await run(graph, gw, pg_engine, "n2", resume="Sam Lee")
+    (q,) = [e for e in events if isinstance(e, ApprovalNeeded)]
+    assert q.kind == "question" and "role and company" in q.payload["question"]
+    _, events = await run(graph, gw, pg_engine, "n2", resume="Staff Engineer at Beta")
     ev = await first_approval(events)
     assert ev.payload["tool_args"]["to"] == "sam@beta.io"
-    assert ev.payload["display"]["contact"].startswith("Sam Lee")
+    assert ev.payload["display"]["contact"] == "Sam Lee (Beta)"
+
+
+async def test_no_invented_personal_line_and_no_blank_template(
+    fake_llm, gateway_factory, pg_engine, coldmail, monkeypatch
+):
+    """Regression: no facts -> no personal line; an empty template field is never shown."""
+    from app.agents.outreach.graph import grounded, template_blanks
+
+    calls = []
+
+    def llm(body):
+        if body["messages"][0]["content"].startswith("You write one personal opening sentence"):
+            calls.append(1)
+            return stream_reply("I saw your recent paper on sustainable logistics.")
+        return handler(body)
+
+    fake_llm.handler = llm
+    gw = gateway_factory()
+    graph = outreach_graph(gw, pg_engine, dry_run=True)
+    inp = {"contact": "Kim Park", "company": "Gamma", "title": "CTO", "email": "kim@gamma.io"}
+    _, events = await run(graph, gw, pg_engine, "g1", inp)
+    await first_approval(events)
+    assert calls == []  # nothing known about Kim: no personal line requested at all
+    assert not grounded("I saw your recent paper on sustainable logistics.", ["test user hogale"])
+    assert template_blanks("I came across your work as  at . I am") == "as  at"
+    assert template_blanks("your work as CTO at Gamma. I am") is None
 
 
 def test_pick_category():
