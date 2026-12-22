@@ -101,12 +101,16 @@ class Nodes:
                     scores[s.intent] = max(scores.get(s.intent, 0.0), s.confidence)
         except StructuredOutputError:
             pass  # keyword hints and the fallback below still apply
-        low = request.lower()
-        for spec in self.registry.chat_agents():
-            if any(k.lower() in low for k in spec.manifest.keywords):
-                for intent in spec.manifest.intents:
-                    scores[intent] = max(scores.get(intent, 0.0), 0.6)
         o = self.settings.orchestrator
+        model_found_task = any(
+            c >= o.intent_threshold for i, c in scores.items() if i != FALLBACK_INTENT
+        )
+        if not model_found_task:  # keywords rescue a miss; they never add a second intent
+            low = request.lower()
+            for spec in self.registry.chat_agents():
+                if any(k.lower() in low for k in spec.manifest.keywords):
+                    for intent in spec.manifest.intents:
+                        scores[intent] = max(scores.get(intent, 0.0), 0.6)
         task = {i: c for i, c in scores.items() if i != FALLBACK_INTENT}
         accepted = {i: c for i, c in task.items() if c >= o.intent_threshold}
         if accepted:
