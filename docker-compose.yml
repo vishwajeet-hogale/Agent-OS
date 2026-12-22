@@ -1,0 +1,31 @@
+# Postgres 16 + pgvector for agent-os.
+# Data lives on the host in ./data/postgres (a bind mount), so it survives container crashes,
+# `docker compose down`, image upgrades and Docker Desktop resets. Delete that folder to wipe it.
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    container_name: agentos-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-agent}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-agent}
+      POSTGRES_DB: ${POSTGRES_DB:-agentos}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"   # localhost only
+    volumes:
+      - ./data/postgres:/var/lib/postgresql/data
+    # Durability settings stay at Postgres defaults (fsync=on, synchronous_commit=on,
+    # full_page_writes=on): a committed write is on disk before Postgres confirms it.
+    command: >
+      postgres
+        -c shared_buffers=128MB
+        -c max_connections=40
+        -c wal_level=replica
+    shm_size: 256mb
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    stop_grace_period: 30s   # let Postgres finish a clean shutdown checkpoint
