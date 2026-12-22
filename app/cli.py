@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import subprocess
 from datetime import datetime
 from pathlib import Path
 
@@ -21,6 +20,8 @@ app.add_typer(llm_app, name="llm")
 app.add_typer(db_app, name="db")
 import_app = typer.Typer(help="One-time imports (sources are opened read-only)")
 app.add_typer(import_app, name="import")
+gmail_app = typer.Typer(help="Gmail (read-only) for the inbox watcher")
+app.add_typer(gmail_app, name="gmail")
 console = Console()
 
 
@@ -379,68 +380,76 @@ def _alembic_upgrade() -> None:
 @db_app.command("backup")
 def db_backup() -> None:
     """pg_dump (custom format) into db.backup_dir, keeping the newest db.backup_keep files."""
-    settings, secrets = _settings(), get_secrets()
-    out_dir = (
-        settings.db.backup_dir
-        if settings.db.backup_dir.is_absolute()
-        else ROOT / settings.db.backup_dir
-    )
-    out_dir.mkdir(parents=True, exist_ok=True)
-    target = out_dir / f"agentos-{datetime.now():%Y%m%d-%H%M%S}.dump"
-    user = secrets.postgres_user or "agent"
-    dbname = secrets.postgres_db or "agentos"
-    cmd = ["docker", "compose", "exec", "-T", "db", "pg_dump", "-U", user, "-d", dbname, "-Fc"]
-    with target.open("wb") as fh:
-        proc = subprocess.run(cmd, cwd=ROOT, stdout=fh, stderr=subprocess.PIPE, check=False)
-    if proc.returncode != 0:
-        target.unlink(missing_ok=True)
-        console.print(f"[red]backup failed:[/] {proc.stderr.decode(errors='replace')[:300]}")
+    from app.scheduler.jobs import backup_db
+
+    code, msg = backup_db(_settings(), get_secrets())
+    console.print(f"[green]{msg}[/]" if code == 0 else f"[red]{msg}[/]")
+    if code != 0:
         raise typer.Exit(1)
-    backups = sorted(out_dir.glob("agentos-*.dump"))
-    for old in backups[: max(0, len(backups) - settings.db.backup_keep)]:
-        old.unlink()
-    console.print(f"[green]backup written:[/] {target.relative_to(ROOT)} ({_size(target)})")
 
 
-@import_app.command("coldmail-contacts")
-def import_coldmail_contacts(
-    db: Path | None = typer.Option(None, help="cold mail SQLite file (default: next to app.py)"),
-    schedule_follow_ups: bool = typer.Option(
-        False, help="set follow-up dates from the old send dates (they then show up as due)"
-    ),
-) -> None:
-    """Copy contacts and their reached-out/followed-up/replied state from the cold mail app."""
-    from app.db.session import make_engine
-    from app.importers.coldmail import import_contacts
+@app.command()
+def worker() -> None:
+    """Run scheduled jobs (inbox watcher, memory curator, backups); catches up missed runs."""
+    from app.bootstrap import open_app
+    from app.scheduler.worker import Worker
 
     settings, secrets = _settings(), get_secrets()
-    if db is None:
-        app_path = secrets.coldmail_app_path
-        if not app_path:
-            console.print("[red]Set COLDMAIL_APP_PATH in .env or pass --db[/]")
-            raise typer.Exit(1)
-        db = Path(app_path).expanduser().parent / "data" / "app.db"
-    if not db.is_file():
-        console.print(f"[red]not found:[/] {db}")
-        raise typer.Exit(1)
 
     async def go():
-        engine = make_engine(settings, secrets)
-        try:
-            return await import_contacts(
-                engine,
-                db,
-                follow_up_days=settings.outreach.follow_up_days,
-                schedule_follow_ups=schedule_follow_ups,
-            )
-        finally:
-            await engine.dispose()
+        async with open_app(settings, secrets, require_db=True) as svc:
+            await Worker(svc, echo=console.print).serve()
 
-    rep = asyncio.run(go())
+    asyncio.run(go())
+
+
+@app.command("run-job")
+def run_job_cmd(name: str) -> None:
+    """Run one scheduled job now (same checks and logging as the worker)."""
+    from rich.markup import escape
+
+    from app.bootstrap import open_app
+    from app.scheduler.jobs import job_names, run_job
+
+    settings, secrets = _settings(), get_secrets()
+
+    async def go():
+        async with open_app(settings, secrets, require_db=True) as svc:
+            if name not in job_names(svc):
+                console.print(f"[red]unknown job {name!r}[/]; have: {', '.join(job_names(svc))}")
+                raise typer.Exit(1)
+            out = await run_job(svc, name)
+            colour = "green" if out.status in ("ok", "interrupted") else "red"
+            console.print(f"[{colour}]{name} \\[{out.status}][/] {escape(out.summary)}")
+            if out.queued:
+                console.print("Review them with `agent-os approvals`.")
+
+    asyncio.run(go())
+
+
+@gmail_app.command("auth")
+def gmail_auth() -> None:
+    """Sign in once in the browser; stores a gmail.readonly refresh token at GMAIL_TOKEN_PATH."""
+    from app.gmail_auth import AuthError, authorize
+
+    secrets = get_secrets()
+    if not (secrets.google_oauth_client_id and secrets.google_oauth_client_secret):
+        console.print("[red]Set GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET in .env[/]")
+        raise typer.Exit(1)
+    path = Path(secrets.gmail_token_path or "./secrets/gmail_token.json").expanduser()
+    path = path if path.is_absolute() else ROOT / path
+    try:
+        out = authorize(
+            secrets.google_oauth_client_id,
+            secrets.google_oauth_client_secret.get_secret_value(),
+            path,
+        )
+    except AuthError as e:
+        console.print(f"[red]Gmail sign-in failed:[/] {e}")
+        raise typer.Exit(1) from e
     console.print(
-        f"read {rep.read}, created {rep.created}, updated {rep.updated}, skipped {rep.skipped}"
+        f"[green]Gmail read-only token saved:[/] {out.relative_to(ROOT) if out.is_relative_to(ROOT) else out}"
     )
-    console.print("statuses: " + ", ".join(f"{k} {v}" for k, v in sorted(rep.statuses.items())))
 
 
 def _size(p: Path) -> str:
