@@ -1,0 +1,10 @@
+name: general_chat
+description: Answers general questions and conversation that no specialist agent handles
+intents: [general_chat]
+input_schema: GeneralChatInput
+output_schema: GeneralChatResult
+tools: []
+streams_answer: true
+examples:
+  - "hi, how are you?"
+  - "explain what pgvector is"

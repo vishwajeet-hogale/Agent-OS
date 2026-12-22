@@ -1,37 +1,47 @@
-"""Phase 1 echo agent: one node that answers with the local model, streaming tokens and thinking."""
+"""General chat: one node that answers with the local model, streaming tokens and thinking."""
 
 from __future__ import annotations
 
-from typing import Annotated, TypedDict
+from typing import TypedDict
 
-from langchain_core.messages import AnyMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
-from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
-from langgraph.graph.message import add_messages
 
 from app.agents.context import AgentContext
+from app.agents.general_chat.schemas import GeneralChatInput, GeneralChatResult
 from app.prompts import load_prompt
 
-NAME = "echo"
+NAME = "general_chat"
 NODE = "chat"  # thinking.per_node key
 
 
-class EchoState(TypedDict):
-    messages: Annotated[list[AnyMessage], add_messages]
+class State(TypedDict, total=False):
+    input: dict
+    result: dict
 
 
-def build_graph(ctx: AgentContext, checkpointer: BaseCheckpointSaver | None = None):
+def build_graph(ctx: AgentContext, checkpointer=None):
     system = load_prompt(__file__, "system.md")
 
-    async def chat(state: EchoState, config: RunnableConfig) -> dict:
-        result = await ctx.gateway.ainvoke(
-            [SystemMessage(content=system), *state["messages"]], node=NODE, config=config
-        )
-        return {"messages": [result.message]}
+    async def chat(state: State, config: RunnableConfig) -> dict:
+        inp = GeneralChatInput.model_validate(state["input"])
+        history = [
+            HumanMessage(content=m["content"])
+            if m["role"] == "user"
+            else AIMessage(content=m["content"])
+            for m in inp.history[-10:]
+        ]
+        msgs = [SystemMessage(content=system), *history, HumanMessage(content=inp.message)]
+        res = await ctx.gateway.ainvoke(msgs, node=NODE, config=config, thinking=ctx.thinking(NODE))
+        return {"result": GeneralChatResult(answer=res.content).model_dump()}
 
-    builder = StateGraph(EchoState)
-    builder.add_node(NODE, chat)
-    builder.add_edge(START, NODE)
-    builder.add_edge(NODE, END)
-    return builder.compile(checkpointer=checkpointer, name=NAME)
+    g = StateGraph(State)
+    g.add_node(NODE, chat)
+    g.add_edge(START, NODE)
+    g.add_edge(NODE, END)
+    return g.compile(checkpointer=checkpointer, name=NAME)
+
+
+def summarize(result: GeneralChatResult) -> str:
+    return result.answer

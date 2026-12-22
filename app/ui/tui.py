@@ -3,6 +3,7 @@ the answer streamed token by token, and inline prompts for interrupts."""
 
 from __future__ import annotations
 
+import json
 import time
 from dataclasses import dataclass, field
 
@@ -192,6 +193,89 @@ class TuiSink:
         question = event.payload.get("question") or event.payload.get("message") or event.kind
         self.console.print(Panel(str(question), title=f"{event.agent} needs input", style="yellow"))
         return self.console.input("[bold yellow]answer ›[/] ")
+
+    def print_tools(self) -> None:
+        if not self.view.tools:
+            self.console.print("[dim]no tool calls in the last run[/]")
+            return
+        for tool in self.view.tools.values():
+            self.console.print(
+                Panel(
+                    Text.assemble(
+                        ("args   ", "bold"),
+                        json.dumps(tool.args, indent=1, default=str),
+                        "\n",
+                        ("result ", "bold"),
+                        tool.result or "…",
+                    ),
+                    title=f"⚙ {tool.name}",
+                    style="red" if tool.is_error else "magenta",
+                )
+            )
+
+
+def render_approval(console: Console, event_payload: dict, agent: str) -> None:
+    kind = event_payload.get("kind")
+    shown = event_payload.get("display") or event_payload.get("tool_args") or {}
+    if kind == "send_email":
+        head = Text.assemble(
+            ("To:      ", "bold"),
+            str(shown.get("to", "")),
+            "\n",
+            ("Subject: ", "bold"),
+            str(shown.get("subject", "")),
+            "\n",
+            ("Attach:  ", "bold"),
+            str(shown.get("attachment_path") or "-"),
+            "\n",
+        )
+        note = event_payload.get("note")
+        body = Text(str(shown.get("body", "")))
+        parts: list[RenderableType] = [head, Text(""), body]
+        if note:
+            parts += [Text(""), Text(note, style="yellow")]
+        console.print(Panel(Group(*parts), title=f"{agent}: approve this email?", style="cyan"))
+    elif kind == "memory_diff":
+        console.print(
+            Panel(
+                Text(str(event_payload.get("diff", ""))),
+                title=f"{agent}: approve this change to memory.md?",
+                style="cyan",
+            )
+        )
+    else:
+        console.print(Panel(json.dumps(event_payload, indent=1, default=str), title=kind))
+
+
+def ask_approval(console: Console) -> str:
+    """Returns approve | edit | reject | later."""
+    choices = {"a": "approve", "e": "edit", "r": "reject", "l": "later"}
+    while True:
+        ans = (
+            console.input("[bold cyan][a]pprove / [e]dit / [r]eject / [l]ater ›[/] ")
+            .strip()
+            .lower()
+        )
+        if ans[:1] in choices:
+            return choices[ans[:1]]
+
+
+def edit_in_editor(text: str, suffix: str = ".txt") -> str:
+    """Open $EDITOR (default: nano) on a temp file and return the edited text."""
+    import os
+    import subprocess
+    import tempfile
+
+    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "nano"
+    with tempfile.NamedTemporaryFile("w+", suffix=suffix, delete=False) as fh:
+        fh.write(text)
+        path = fh.name
+    try:
+        subprocess.run([*editor.split(), path], check=False)
+        with open(path) as fh:
+            return fh.read()
+    finally:
+        os.unlink(path)
 
 
 def _short(v: object, n: int = 40) -> str:

@@ -11,7 +11,7 @@ import logging
 import time
 from typing import Any
 
-from langchain_core.messages import AIMessageChunk, BaseMessage
+from langchain_core.messages import AIMessageChunk
 from pydantic import ValidationError
 
 from app.llm.gateway import STRUCTURED_TAG
@@ -41,6 +41,7 @@ class StreamAdapter:
         self._task_started: dict[str, float] = {}
         self.final_text: dict[str, str] = {}  # message_id -> answer text at the root level
         self.interrupted = False
+        self._seen_interrupts: set[str] = set()
 
     def agent_of(self, ns: tuple[str, ...]) -> str:
         """Namespace segments look like 'node_name:task_id'; the innermost names the agent."""
@@ -68,10 +69,9 @@ class StreamAdapter:
 
     def _messages(self, agent: str, ns: tuple[str, ...], data: Any) -> list[Event]:
         message, meta = data
-        if not isinstance(message, AIMessageChunk | BaseMessage) or message.type not in (
-            "ai",
-            "AIMessageChunk",
-        ):
+        # Only streamed LLM chunks. LangGraph also replays whole messages that nodes write to
+        # state (e.g. the final answer appended to history); those are not new tokens.
+        if not isinstance(message, AIMessageChunk):
             return []
         node = meta.get("langgraph_node")
         structured = STRUCTURED_TAG in (meta.get("tags") or [])
@@ -120,6 +120,11 @@ class StreamAdapter:
         out: list[Event] = []
         for intr in data.get("__interrupt__", ()) or ():
             self.interrupted = True
+            iid = getattr(intr, "id", None)
+            if iid is not None:
+                if iid in self._seen_interrupts:
+                    continue  # the same interrupt surfaces from the subgraph and the root
+                self._seen_interrupts.add(iid)
             value = getattr(intr, "value", intr)
             payload = value if isinstance(value, dict) else {"question": str(value)}
             out.append(

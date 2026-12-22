@@ -57,29 +57,24 @@ def chat(
 
 
 async def _chat(settings: Settings, secrets: Secrets, thread: str | None, hide: bool) -> None:
-    from app.agents.context import AgentContext
-    from app.agents.echo.graph import NAME, build_graph
-    from app.db.session import open_persistence
-    from app.llm.gateway import Gateway
-    from app.observability import langfuse as lf
-    from app.runtime import new_id, run_graph
+    from app.bootstrap import open_app
+    from app.graphs import CHAT_GRAPH, build_named_graph
+    from app.runtime import new_id
     from app.ui.tui import TuiSink
 
-    gateway = Gateway(settings)
-    health = await gateway.healthy()
-    if not health.ok:
-        console.print(f"[red]Model runtime not ready:[/] {health.detail}")
-        console.print(f"[dim]active profile: {settings.llm.active} (config.yaml llm.active)[/]")
-        raise typer.Exit(1)
-    caps = await gateway.capabilities()
-    traced = lf.init_langfuse(settings, secrets)
-    show = settings.thinking.show_in_ui and not hide
-
-    async with open_persistence(settings, secrets) as persist:
-        graph = build_graph(AgentContext(settings, gateway), checkpointer=persist.checkpointer)
+    async with open_app(settings, secrets) as app:
+        health = await app.gateway.healthy()
+        if not health.ok:
+            console.print(f"[red]Model runtime not ready:[/] {health.detail}")
+            console.print(f"[dim]active profile: {settings.llm.active} (config.yaml llm.active)[/]")
+            raise typer.Exit(1)
+        caps = await app.gateway.capabilities()
+        approvals = _approvals(app)
+        graph = build_named_graph(CHAT_GRAPH, app)
         thread_id = thread or new_id()
-        _banner(settings, caps, persist, traced, thread_id)
-        sink = TuiSink(console, show_thinking=show)
+        _banner(settings, caps, app.persistence, app.traced, thread_id)
+        await _startup_notices(app, approvals)
+        sink = TuiSink(console, show_thinking=settings.thinking.show_in_ui and not hide)
         while True:
             try:
                 text = (await asyncio.to_thread(console.input, "[bold]› [/]")).strip()
@@ -92,33 +87,119 @@ async def _chat(settings: Settings, secrets: Secrets, thread: str | None, hide: 
             if text == "/think":
                 sink.print_last_thinking()
                 continue
+            if text == "/tools":
+                sink.print_tools()
+                continue
             if text == "/new":
                 thread_id = new_id()
                 console.print(f"[dim]new thread {thread_id}[/]")
                 continue
-            graph_input: object = {"messages": [HumanMessage(content=text)]}
-            resume = None
-            while True:
-                sink.start()
-                try:
-                    outcome = await run_graph(
-                        graph,
-                        graph_input,
-                        settings=settings,
-                        sink=sink,
-                        thread_id=thread_id,
-                        root_agent=NAME,
-                        intent="chat",
-                        runs=persist.runs,
-                        resume=resume,
-                    )
-                finally:
-                    await sink.close()
-                    console.print()
-                if outcome.status != "interrupted" or not outcome.interrupts:
-                    break
-                resume = sink.ask_interrupt(outcome.interrupts[0])
-    lf.flush()
+            await _drive(
+                app,
+                graph,
+                CHAT_GRAPH,
+                sink,
+                thread_id,
+                approvals,
+                {"messages": [HumanMessage(content=text)]},
+            )
+
+
+async def _drive(app, graph, graph_name, sink, thread_id, approvals, graph_input, resume=None):
+    """Run a graph turn and keep resolving interrupts with me until it finishes or I defer."""
+    from app.runtime import run_graph
+
+    while True:
+        sink.start()
+        try:
+            outcome = await run_graph(
+                graph,
+                graph_input,
+                settings=app.settings,
+                sink=sink,
+                thread_id=thread_id,
+                root_agent=graph_name,
+                intent="chat" if graph_name == "orchestrator" else graph_name,
+                runs=app.persistence.runs,
+                resume=resume,
+                approvals=approvals,
+                graph_name=graph_name,
+            )
+        finally:
+            await sink.close()
+            console.print()
+        if outcome.status != "interrupted" or not outcome.interrupts:
+            return outcome
+        resume = await _resolve_interrupts(sink, approvals, outcome.interrupts)
+        if resume is None:
+            console.print("[yellow]Saved for later: run `agent-os approvals` to decide.[/]")
+            return outcome
+
+
+async def _resolve_interrupts(sink, approvals, interrupts):
+    """Ask me about each interrupt. Returns the resume value, an id->value map, or None (later)."""
+    from app.registry.approvals import APPROVAL_KINDS
+    from app.ui.tui import ask_approval, edit_in_editor, render_approval
+
+    values: dict = {}
+    for ev in interrupts:
+        if ev.kind in APPROVAL_KINDS:
+            if approvals is None or "approval_id" not in ev.payload:
+                console.print("[red]Approvals need Postgres; rejecting this action.[/]")
+                values[ev.interrupt_id] = {"decision": "rejected", "token": None}
+                continue
+            render_approval(console, ev.payload, ev.agent)
+            choice = await asyncio.to_thread(ask_approval, console)
+            if choice == "later":
+                return None
+            tool_args = dict(ev.payload.get("tool_args") or {})
+            decision = {"approve": "approved", "reject": "rejected", "edit": "edited"}[choice]
+            if choice == "edit":
+                field = ev.payload.get("edit_field", "body")
+                tool_args[field] = await asyncio.to_thread(
+                    edit_in_editor, str(tool_args.get(field, ""))
+                )
+            values[ev.interrupt_id] = await approvals.decide(
+                ev.payload["approval_id"], decision, tool_args
+            )
+        else:
+            values[ev.interrupt_id] = await asyncio.to_thread(sink.ask_interrupt, ev)
+    return next(iter(values.values())) if len(values) == 1 else values
+
+
+def _approvals(app):
+    if app.persistence.engine is None:
+        return None
+    from app.registry.approvals import Approvals
+
+    return Approvals(app.persistence.engine)
+
+
+async def _startup_notices(app, approvals) -> None:
+    """Pending approvals and scheduled-run summaries since I last opened chat."""
+    if approvals is None:
+        return
+    from sqlalchemy import text
+
+    seen_file = ROOT / "data" / "cache" / "tui_last_seen"
+    last_seen = seen_file.read_text().strip() if seen_file.exists() else "1970-01-01T00:00:00+00:00"
+    async with app.persistence.engine.connect() as conn:
+        rows = (
+            await conn.execute(
+                text(
+                    "SELECT intent, status, summary, ended_at FROM runs WHERE trigger = 'schedule' "
+                    "AND ended_at > CAST(:t AS timestamptz) ORDER BY ended_at"
+                ),
+                {"t": last_seen},
+            )
+        ).all()
+    for intent, status, summary, ended in rows:
+        console.print(f"[cyan]⏰ {intent}[/] [dim]{ended:%a %H:%M} · {status}[/] {summary or ''}")
+    n = await approvals.count_pending()
+    if n:
+        console.print(f"[bold yellow]{n} pending approval(s)[/] · run `agent-os approvals`")
+    seen_file.parent.mkdir(parents=True, exist_ok=True)
+    seen_file.write_text(datetime.now().astimezone().isoformat())
 
 
 def _banner(settings: Settings, caps, persist, traced: bool, thread_id: str) -> None:
@@ -133,7 +214,52 @@ def _banner(settings: Settings, caps, persist, traced: bool, thread_id: str) -> 
     else:
         console.print(f"[yellow]history: memory only, Postgres unreachable ({persist.reason})[/]")
     console.print("[dim]tracing: Langfuse[/]" if traced else "[dim]tracing: off[/]")
-    console.print(f"[dim]thread {thread_id} · /think /new /exit[/]")
+    console.print(f"[dim]thread {thread_id} · /think /tools /new /exit[/]")
+
+
+# ----- approvals -------------------------------------------------------------------------------
+
+
+@app.command()
+def approvals() -> None:
+    """Review pending approvals (from chat or scheduled runs) and resume their threads."""
+    settings, secrets = _settings(), get_secrets()
+    asyncio.run(_approvals_cmd(settings, secrets))
+
+
+async def _approvals_cmd(settings: Settings, secrets: Secrets) -> None:
+    from langgraph.types import Command  # noqa: F401  (resume happens in run_graph)
+
+    from app.bootstrap import open_app
+    from app.graphs import build_named_graph
+    from app.streaming.events import ApprovalNeeded
+    from app.ui.tui import TuiSink
+
+    async with open_app(settings, secrets, require_db=True) as app:
+        svc = _approvals(app)
+        pending = await svc.pending()
+        if not pending:
+            console.print("[green]No pending approvals.[/]")
+            return
+        console.print(f"[bold]{len(pending)} pending approval(s)[/]")
+        sink = TuiSink(console, show_thinking=False)
+        graphs: dict[str, object] = {}
+        for row in pending:
+            console.print(
+                f"[dim]{row.created_at:%Y-%m-%d %H:%M} · {row.graph} · thread {row.thread_id}[/]"
+            )
+            event = ApprovalNeeded(
+                run_id=row.run_id,
+                agent=row.agent,
+                kind=row.kind,
+                interrupt_id=row.interrupt_id,
+                payload={**row.payload, "approval_id": row.id},
+            )
+            resume = await _resolve_interrupts(sink, svc, [event])
+            if resume is None:
+                continue
+            graph = graphs.setdefault(row.graph, build_named_graph(row.graph, app))
+            await _drive(app, graph, row.graph, sink, row.thread_id, svc, None, resume=resume)
 
 
 # ----- health / llm ------------------------------------------------------------------------

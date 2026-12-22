@@ -13,6 +13,7 @@ from langgraph.types import Command
 from app.config import Settings
 from app.db.session import RunsRepo
 from app.observability import langfuse as lf
+from app.registry.approvals import APPROVAL_KINDS
 from app.streaming.adapter import STREAM_MODES, StreamAdapter
 from app.streaming.events import ApprovalNeeded, Error, Event, RunDone
 from app.streaming.sinks import Sink
@@ -48,6 +49,8 @@ async def run_graph(
     runs: RunsRepo | None = None,
     resume: Any = None,
     agents: list[str] | None = None,
+    approvals: Any = None,
+    graph_name: str | None = None,
 ) -> RunOutcome:
     run_id = new_id()
     callbacks = lf.run_callbacks()
@@ -69,6 +72,19 @@ async def run_graph(
 
     async def emit(event: Event) -> None:
         if isinstance(event, ApprovalNeeded):
+            if approvals is not None and event.kind in APPROVAL_KINDS:
+                try:
+                    event.payload["approval_id"] = await approvals.record(
+                        thread_id=thread_id,
+                        run_id=run_id,
+                        graph=graph_name or root_agent,
+                        agent=event.agent,
+                        kind=event.kind,
+                        interrupt_id=event.interrupt_id,
+                        payload=event.payload,
+                    )
+                except Exception:
+                    log.exception("could not record approval")
             interrupts.append(event)
         await sink.handle(event)
 
@@ -89,6 +105,12 @@ async def run_graph(
         await sink.handle(Error(run_id=run_id, agent=root_agent, message=error))
 
     final = "".join(adapter.final_text.values()) or None
+    if status == "ok" and getattr(graph, "checkpointer", None) is not None:
+        try:
+            values = (await graph.aget_state(config)).values
+            final = values.get("final") or final
+        except Exception:
+            log.exception("could not read final state")
     duration = int((time.monotonic() - started) * 1000)
     await sink.handle(
         RunDone(run_id=run_id, agent=root_agent, status=status, final=final, duration_ms=duration)

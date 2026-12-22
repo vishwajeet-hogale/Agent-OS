@@ -1,0 +1,10 @@
+name: resume_matcher
+description: Picks the best of my resume variants for a job description and lists missing keywords
+intents: [match_resume]
+input_schema: ResumeMatchInput
+output_schema: ResumeMatchResult
+tools: [fs.read_text, pdf.extract, resumes.index, resumes.search]
+keywords: [resume, jd, job description, which cv]
+examples:
+  - "which resume should I use for this JD: ~/Downloads/jd.pdf"
+  - "pick my best resume for this job description <pasted text>"
