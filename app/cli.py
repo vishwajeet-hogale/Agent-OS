@@ -427,6 +427,37 @@ def run_job_cmd(name: str) -> None:
     asyncio.run(go())
 
 
+@import_app.command("interviews")
+def import_interviews(
+    folder: Path | None = typer.Argument(None, help="folder of notes (default: paths.interviews)"),
+) -> None:
+    """Add interview notes from a folder (.md/.txt/.pdf) to Postgres; files are only read."""
+    from app.db.session import make_engine
+    from app.importers.interviews import import_folder
+    from app.tools.deps import ToolDeps, set_tool_deps
+
+    settings, secrets = _settings(), get_secrets()
+    folder = folder or settings.paths.interviews
+    if folder is None or not Path(folder).is_dir():
+        console.print("[red]Give a folder, or set paths.interviews in config.yaml[/]")
+        raise typer.Exit(1)
+
+    async def go():
+        engine = make_engine(settings, secrets)
+        set_tool_deps(ToolDeps(settings, engine, None))
+        try:
+            return await import_folder(Path(folder))
+        finally:
+            await engine.dispose()
+
+    rep = asyncio.run(go())
+    console.print(
+        f"added {len(rep.added)}, already there {len(rep.existing)}, skipped {len(rep.skipped)}"
+    )
+    if rep.added:
+        console.print("Scores are computed in your next interview report (ask in `agent-os chat`).")
+
+
 @gmail_app.command("auth")
 def gmail_auth() -> None:
     """Sign in once in the browser; stores a gmail.readonly refresh token at GMAIL_TOKEN_PATH."""
