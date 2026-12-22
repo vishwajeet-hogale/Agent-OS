@@ -10,7 +10,8 @@ conversations. When I ask for something a specialist does, tell me the exact phr
 Typical tasks:
 - Pick the best resume for a job description (paste it or give a file path).
 - Cold email a person from their LinkedIn PDF (drop PDFs in ~/Desktop/JobHunt/LinkedIn and say
-  "reach out to jane-doe.pdf"), or follow up with a known contact. I see an approval card with
+  "reach out to jane-doe.pdf"), or without a PDF: "email Jane Doe at Acme, jane@acme.com, she
+  leads their perception team, use the CV template". Or follow up with a known contact. I see an approval card with
   the full email and can approve, ask for changes in words ([c]hange), edit, reject or decide
   later (`agent-os approvals`).
 - Check Gmail (read-only) for replies and due follow-ups.

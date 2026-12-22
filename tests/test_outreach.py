@@ -356,3 +356,63 @@ async def test_change_by_talking_then_approve(fake_llm, gateway_factory, pg_engi
     dec2 = await approvals.decide(ev2.payload["approval_id"], "approved")
     out, _ = await run(graph, gw, pg_engine, "v1", resume=dec2)
     assert out.status == "ok" and coldmail[-1]["body"] == "Short and specific."
+
+
+async def test_new_person_from_chat_without_profile(fake_llm, gateway_factory, pg_engine, coldmail):
+    """No LinkedIn PDF: name, company, email and what I said about them are enough."""
+    from sqlalchemy import text
+
+    seen = {}
+
+    def llm(body):
+        system = body["messages"][0]["content"]
+        if system.startswith("You write one personal opening sentence"):
+            seen["facts"] = body["messages"][-1]["content"]
+            return stream_reply("Your perception work at Acme caught my eye.")
+        return handler(body)
+
+    fake_llm.handler = llm
+    gw = gateway_factory()
+    graph = outreach_graph(gw, pg_engine, dry_run=True)
+    inp = {
+        "contact": "Jane Doe",
+        "company": "Acme",
+        "email": "jane@acme.com",
+        "about": "leads the perception team; we met at CVPR",
+        "template": "computer vision",
+    }
+    out, events = await run(graph, gw, pg_engine, "n1", inp)
+    ev = await first_approval(events)
+    assert out.status == "interrupted"
+    assert ev.payload["tool_args"]["to"] == "jane@acme.com"
+    assert ev.payload["display"]["category"] == "Computer Vision & Deep Learning"
+    assert "we met at CVPR" in seen["facts"]
+    async with pg_engine.connect() as c:
+        row = (
+            await c.execute(text("SELECT name, first_name, company, parsed_json FROM contacts"))
+        ).one()
+    assert row[:3] == ("Jane Doe", "Jane", "Acme") and row[3]["source"] == "chat"
+
+
+async def test_only_an_email_asks_for_the_name(fake_llm, gateway_factory, pg_engine, coldmail):
+    fake_llm.handler = handler
+    gw = gateway_factory()
+    graph = outreach_graph(gw, pg_engine, dry_run=True)
+    _, events = await run(graph, gw, pg_engine, "n2", {"email": "sam@beta.io"})
+    (q,) = [e for e in events if isinstance(e, ApprovalNeeded)]
+    assert q.kind == "question" and "full name" in q.payload["question"]
+    _, events = await run(graph, gw, pg_engine, "n2", resume="Sam Lee")
+    ev = await first_approval(events)
+    assert ev.payload["tool_args"]["to"] == "sam@beta.io"
+    assert ev.payload["display"]["contact"].startswith("Sam Lee")
+
+
+def test_pick_category():
+    from app.agents.outreach.graph import pick_category
+
+    cats = ["ML, Evaluation & Agentic", "Computer Vision & Deep Learning"]
+    assert pick_category("CV", cats) == cats[1]
+    assert pick_category("computer vision", cats) == cats[1]
+    assert pick_category("ML", cats) == cats[0]
+    assert pick_category("agentic", cats) == cats[0]
+    assert pick_category(None, cats) is None

@@ -9,8 +9,19 @@ class OutreachInput(BaseModel):
     )
     contact: str | None = Field(
         None,
-        description="name or email of an existing contact to follow up with",
+        description="the person's full name (or their email if no name is given)",
         json_schema_extra={"slot": "text"},
+    )
+    company: str | None = Field(None, description="the person's company, if mentioned")
+    title: str | None = Field(None, description="the person's job title or role, if mentioned")
+    about: str | None = Field(
+        None,
+        description="anything said about the person or how I know them "
+        "(their work, where we met, who referred me)",
+    )
+    template: str | None = Field(
+        None,
+        description="which email template to use if mentioned, e.g. ML or computer vision",
     )
     email: str | None = Field(
         None, description="the contact's email address", json_schema_extra={"slot": "email"}
@@ -25,8 +36,7 @@ class OutreachInput(BaseModel):
     )
     profile: str | None = Field(
         None,
-        description="the LinkedIn profile PDF of the person to reach out to (path), "
-        "or the name/email of an existing contact",
+        description="the person's LinkedIn profile PDF (path) or pasted profile text; optional",
         json_schema_extra={"slot": "path_or_text", "exts": [".pdf"]},
         validate_default=True,
     )
@@ -34,7 +44,9 @@ class OutreachInput(BaseModel):
     @field_validator("profile", mode="after")
     @classmethod
     def need_someone(cls, v: str | None, info: ValidationInfo) -> str | None:
-        if not (v or info.data.get("contact") or info.data.get("contact_id")):
+        if not (
+            v or info.data.get("contact") or info.data.get("contact_id") or info.data.get("email")
+        ):
             raise ValueError("no person given")
         return v
 

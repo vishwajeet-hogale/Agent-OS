@@ -82,6 +82,25 @@ def decide_step(
     return step, ""
 
 
+EMAIL_LIKE = re.compile(r"[^@\s]+@[^@\s]+\.[A-Za-z]{2,}")
+
+
+def pick_category(hint: str | None, categories: list[str]) -> str | None:
+    """Map 'CV', 'computer vision', 'ML', 'agentic' ... to one of the template categories."""
+    if not hint:
+        return None
+    h = hint.lower()
+    aliases = {"cv": "vision", "vision": "vision", "ml": "ml", "agent": "agentic", "eval": "eval"}
+    for c in categories:
+        cl = c.lower()
+        if h in cl or any(k in h.split() and v in cl for k, v in aliases.items()):
+            return c
+    for c in categories:  # any shared word
+        if set(re.findall(r"[a-z]+", h)) & set(re.findall(r"[a-z]+", c.lower())):
+            return c
+    return None
+
+
 def resolve_profile_path(profile: str, folder: Path | None) -> Path:
     """A bare file name (jane-doe.pdf) is looked up in paths.linkedin_pdfs, then as given."""
     p = Path(profile.strip()).expanduser()
@@ -142,15 +161,34 @@ def build_graph(ctx: AgentContext, checkpointer=None):
         if profile and (looks_like_path(profile) or len(profile) >= 200):
             return await from_profile(profile, inp, config)
         query = (inp.contact or profile or inp.email or "").strip()
-        return await from_query(query, config)
+        got = await from_query(query, inp, config)
+        return {**got, "profile": {**chat_profile(inp), **(got.get("profile") or {})}}
 
-    async def from_query(query: str, config: RunnableConfig) -> dict:
-        matches = await tools.call("contacts.find", {"query": query, "limit": 5}, config=config)
+    def chat_profile(inp: OutreachInput) -> dict:
+        """What I said in chat about the person, in the same shape as a parsed profile."""
+        out: dict = {}
+        if inp.about:
+            out["facts"] = [inp.about.strip()[:400]]
+        if inp.title:
+            out["title"] = inp.title
+        if inp.company:
+            out["company"] = inp.company
+        if inp.template:
+            out["template_hint"] = inp.template
+        return out
+
+    async def from_query(query: str, inp: OutreachInput, config: RunnableConfig) -> dict:
+        matches = []
+        for q in dict.fromkeys(x for x in (query, inp.email) if x):  # name, then email
+            matches = await tools.call("contacts.find", {"query": q, "limit": 5}, config=config)
+            if matches:
+                break
+        if matches and inp.company:  # same name at another company = a different person
+            key = inp.company.strip().lower()
+            same = [m for m in matches if key in (m["contact"].get("company") or "").lower()]
+            matches = same
         if not matches:
-            return {
-                "skip_reason": f"I don't know anyone matching {query!r}. "
-                "Give me their LinkedIn PDF to add them."
-            }
+            return await new_contact(query, inp, config)
         pick = matches[0]
         if len(matches) > 1:
             listing = "\n".join(
@@ -166,6 +204,36 @@ def build_graph(ctx: AgentContext, checkpointer=None):
                 return {"skip_reason": "no contact picked"}
             pick = matches[idx]
         return {"contact": pick["contact"], "outreach": pick["outreach"] or {}}
+
+    async def new_contact(query: str, inp: OutreachInput, config: RunnableConfig) -> dict:
+        """Someone not in my contacts and no profile: add them from what I said in chat."""
+        name = query if query and not EMAIL_LIKE.fullmatch(query) else ""
+        if not name:
+            name = str(
+                interrupt(
+                    {
+                        "kind": "question",
+                        "question": "I don't know this person yet. What's their full name "
+                        "(and company)?",
+                    }
+                )
+            ).strip()
+            if not name:
+                return {"skip_reason": "no name given"}
+        first, last = split_name(name)
+        fields = {
+            "name": name,
+            "first_name": first,
+            "last_name": last,
+            "company": inp.company,
+            "title": inp.title,
+            "email": inp.email,  # regex-extracted from my words; never model-written
+        }
+        parsed = {"source": "chat", **({"about": inp.about} if inp.about else {})}
+        up = await tools.call(
+            "contacts.upsert", {"fields": fields, "parsed": parsed}, config=config
+        )
+        return {"contact": up["contact"], "outreach": up["outreach"] or {}}
 
     async def from_profile(profile: str, inp: OutreachInput, config: RunnableConfig) -> dict:
         source_pdf = None
@@ -292,7 +360,9 @@ def build_graph(ctx: AgentContext, checkpointer=None):
         outreach = state.get("outreach") or {}
         profile = state.get("profile") or {}
         cats = [c["category"] for c in await categories(config)]
-        category = outreach.get("category") or profile.get("category")
+        category = pick_category(profile.get("template_hint"), cats) or (
+            outreach.get("category") or profile.get("category")
+        )
         if category not in cats:
             category = cats[0]
         personal = None

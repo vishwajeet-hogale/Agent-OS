@@ -22,7 +22,7 @@ go out is [GO_LIVE.md](GO_LIVE.md).
 | Ask in chat | Agent | What happens |
 |---|---|---|
 | "which resume should I use for this JD: ~/Downloads/jd.pdf" | resume_matcher | Embeds your resume PDFs (only changed ones), ranks variants, lists missing keywords |
-| "reach out to jane-doe.pdf" · "follow up with Ada Lovelace" | outreach | Reads the LinkedIn PDF, decides new / follow-up / skip, drafts from your cold mail templates, shows an approval card |
+| "reach out to jane-doe.pdf" · "email Jane Doe at Acme, jane@acme.com, she leads perception" · "follow up with Ada Lovelace" | outreach | From a LinkedIn PDF or just name + company + email (added as a contact), decides new / follow-up / skip, drafts from your cold mail templates, shows an approval card |
 | "did anyone reply to my cold emails?" | inbox_watcher | Reads Gmail (read-only), classifies replies, updates statuses, lists due follow-ups |
 | "who do I know at NVIDIA?" · "recruiters at Waymo I haven't emailed" | contact_finder | Searches contacts by company, title, location, industry, outreach status |
 | "how many follow-ups did I send this month?" · "mark Jane Doe as replied" | db_assistant | Writes SQL over your data; reads run read-only, changes need approval |
