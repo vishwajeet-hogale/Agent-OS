@@ -19,6 +19,8 @@ llm_app = typer.Typer(help="Model runtime commands")
 db_app = typer.Typer(help="Database commands")
 app.add_typer(llm_app, name="llm")
 app.add_typer(db_app, name="db")
+import_app = typer.Typer(help="One-time imports (sources are opened read-only)")
+app.add_typer(import_app, name="import")
 console = Console()
 
 
@@ -310,6 +312,18 @@ async def _health(settings: Settings, secrets: Secrets) -> None:
         _line("langfuse", lf.auth_check(), secrets.langfuse_base_url or "default host")
     else:
         _line("langfuse", False, "disabled or LANGFUSE_PUBLIC_KEY/SECRET_KEY not set in .env")
+    from app.mcp.hub import McpHub
+
+    async with McpHub(settings) as hub:
+        for name, st in hub.status.items():
+            detail = f"{len(st.tools)} tools" if st.ok else (st.error or "failed")
+            _line(f"mcp {name}", st.ok, detail)
+    mode = (
+        "DRY RUN (nothing is sent)"
+        if settings.outreach.dry_run
+        else "LIVE: approved emails are sent"
+    )
+    _line("outreach", True, mode)
 
 
 def _line(name: str, ok: bool, detail: str) -> None:
@@ -386,6 +400,47 @@ def db_backup() -> None:
     for old in backups[: max(0, len(backups) - settings.db.backup_keep)]:
         old.unlink()
     console.print(f"[green]backup written:[/] {target.relative_to(ROOT)} ({_size(target)})")
+
+
+@import_app.command("coldmail-contacts")
+def import_coldmail_contacts(
+    db: Path | None = typer.Option(None, help="cold mail SQLite file (default: next to app.py)"),
+    schedule_follow_ups: bool = typer.Option(
+        False, help="set follow-up dates from the old send dates (they then show up as due)"
+    ),
+) -> None:
+    """Copy contacts and their reached-out/followed-up/replied state from the cold mail app."""
+    from app.db.session import make_engine
+    from app.importers.coldmail import import_contacts
+
+    settings, secrets = _settings(), get_secrets()
+    if db is None:
+        app_path = secrets.coldmail_app_path
+        if not app_path:
+            console.print("[red]Set COLDMAIL_APP_PATH in .env or pass --db[/]")
+            raise typer.Exit(1)
+        db = Path(app_path).expanduser().parent / "data" / "app.db"
+    if not db.is_file():
+        console.print(f"[red]not found:[/] {db}")
+        raise typer.Exit(1)
+
+    async def go():
+        engine = make_engine(settings, secrets)
+        try:
+            return await import_contacts(
+                engine,
+                db,
+                follow_up_days=settings.outreach.follow_up_days,
+                schedule_follow_ups=schedule_follow_ups,
+            )
+        finally:
+            await engine.dispose()
+
+    rep = asyncio.run(go())
+    console.print(
+        f"read {rep.read}, created {rep.created}, updated {rep.updated}, skipped {rep.skipped}"
+    )
+    console.print("statuses: " + ", ".join(f"{k} {v}" for k, v in sorted(rep.statuses.items())))
 
 
 def _size(p: Path) -> str:

@@ -91,6 +91,7 @@ def add_tool(spec: ToolSpec) -> None:
 
 def load_local_tools() -> None:
     """Import the modules that register local tools."""
+    import app.tools.db_tools
     import app.tools.fs
     import app.tools.pdf
     import app.tools.vectors  # noqa: F401
@@ -137,8 +138,10 @@ class ToolBox:
         args: dict[str, Any] | None = None,
         *,
         approval_token: str | None = None,
+        idempotency_key: str | None = None,
         config: RunnableConfig | None = None,
     ) -> Any:
+        """Run a tool under policy. `idempotency_key` overrides the tool's own key function."""
         args = dict(args or {})
         call_id = uuid.uuid4().hex[:12]
         if name not in self.allowed:
@@ -156,8 +159,8 @@ class ToolBox:
                 if self.guard is None:
                     raise ToolRejected(f"{name} needs an approval token but no guard is set")
                 await self.guard.consume_token(approval_token, name, args)
-            if spec.idempotency_key is not None:
-                key = spec.idempotency_key(args)
+            if idempotency_key is not None or spec.idempotency_key is not None:
+                key = idempotency_key or spec.idempotency_key(args)  # type: ignore[misc]
                 if self.guard is not None:
                     if not await self.guard.idem_begin(key):
                         raise ToolRejected(f"{name} already done for {key!r}; not repeating it")

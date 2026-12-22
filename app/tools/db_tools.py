@@ -1,0 +1,252 @@
+"""Contacts and outreach state in Postgres (the source of truth for who got which email)."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from sqlalchemy import func, or_, select
+
+from app.db.models import Contact, Outreach
+from app.registry.tools import register_tool
+from app.tools.deps import engine
+
+CONTACT_FIELDS = ("name", "first_name", "last_name", "title", "company", "linkedin_url", "email")
+OUTREACH_FIELDS = (
+    "status",
+    "gmail_thread_id",
+    "last_sent_at",
+    "next_follow_up_at",
+    "template",
+    "category",
+)
+STATUSES = ("new", "sent", "follow_up_1", "follow_up_2", "replied", "closed", "skipped")
+SEND_KEY_PREFIX = "send:"  # idempotency keys of real sends: send:<contact_id>:<step>
+
+
+def _iso(v: Any) -> Any:
+    return v.isoformat() if isinstance(v, datetime) else v
+
+
+def contact_dict(c: Contact) -> dict[str, Any]:
+    return {f: getattr(c, f) for f in ("id", *CONTACT_FIELDS, "source_pdf")}
+
+
+def outreach_dict(o: Outreach | None) -> dict[str, Any] | None:
+    if o is None:
+        return None
+    return {f: _iso(getattr(o, f)) for f in ("id", "contact_id", *OUTREACH_FIELDS, "notes")}
+
+
+def _norm(fields: dict[str, Any]) -> dict[str, Any]:
+    out = {k: (str(v).strip() or None) if v is not None else None for k, v in fields.items()}
+    if out.get("email"):
+        out["email"] = out["email"].lower()
+    if out.get("linkedin_url"):
+        out["linkedin_url"] = out["linkedin_url"].rstrip("/").split("?")[0]
+    if not out.get("name"):
+        out["name"] = (
+            " ".join(x for x in (out.get("first_name"), out.get("last_name")) if x) or None
+        )
+    return out
+
+
+@register_tool(
+    "contacts.upsert",
+    "Create or update a contact (matched by email, LinkedIn URL, or name+company); "
+    "ensures an outreach row exists",
+    "write",
+)
+async def upsert_contact(
+    fields: dict[str, Any],
+    source_pdf: str | None = None,
+    parsed: dict | None = None,
+    contact_id: int | None = None,
+) -> dict[str, Any]:
+    f = _norm({k: fields.get(k) for k in CONTACT_FIELDS})
+    if not f.get("name") and contact_id is None:
+        raise ValueError("a contact needs at least a name")
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    async with AsyncSession(engine(), expire_on_commit=False) as s, s.begin():
+        conds = []
+        if f.get("email"):
+            conds.append(Contact.email == f["email"])
+        if f.get("linkedin_url"):
+            conds.append(Contact.linkedin_url == f["linkedin_url"])
+        if f.get("company") and f.get("name"):
+            conds.append(
+                (func.lower(Contact.name) == f["name"].lower())
+                & (func.lower(Contact.company) == f["company"].lower())
+            )
+        if contact_id is not None:
+            existing = await s.get(Contact, contact_id)
+            if existing is None:
+                raise ValueError(f"no contact {contact_id}")
+        elif conds:
+            existing = (
+                await s.execute(select(Contact).where(or_(*conds)).limit(1))
+            ).scalar_one_or_none()
+        else:
+            existing = None
+        created = existing is None
+        c = existing or Contact(name=f["name"])
+        for k, v in f.items():
+            if v is not None:  # never blank out known data
+                setattr(c, k, v)
+        if source_pdf:
+            c.source_pdf = source_pdf
+        if parsed is not None:
+            c.parsed_json = parsed
+        s.add(c)
+        await s.flush()
+        o = (
+            await s.execute(select(Outreach).where(Outreach.contact_id == c.id))
+        ).scalar_one_or_none()
+        if o is None:
+            o = Outreach(contact_id=c.id, status="new")
+            s.add(o)
+            await s.flush()
+        return {"contact": contact_dict(c), "outreach": outreach_dict(o), "created": created}
+
+
+@register_tool("outreach.get", "Get a contact and its outreach state by contact id", "read")
+async def get_outreach(contact_id: int) -> dict[str, Any]:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    async with AsyncSession(engine()) as s:
+        c = await s.get(Contact, contact_id)
+        if c is None:
+            raise ValueError(f"no contact {contact_id}")
+        o = (
+            await s.execute(select(Outreach).where(Outreach.contact_id == contact_id))
+        ).scalar_one_or_none()
+        return {"contact": contact_dict(c), "outreach": outreach_dict(o)}
+
+
+@register_tool(
+    "contacts.find", "Find contacts by name, email or company (case-insensitive)", "read"
+)
+async def find_contacts(query: str, limit: int = 5) -> list[dict[str, Any]]:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    q = f"%{query.strip().lower()}%"
+    async with AsyncSession(engine()) as s:
+        rows = (
+            await s.execute(
+                select(Contact, Outreach)
+                .outerjoin(Outreach, Outreach.contact_id == Contact.id)
+                .where(
+                    or_(
+                        func.lower(Contact.name).like(q),
+                        func.lower(Contact.email).like(q),
+                        func.lower(Contact.company).like(q),
+                    )
+                )
+                .limit(limit)
+            )
+        ).all()
+        return [{"contact": contact_dict(c), "outreach": outreach_dict(o)} for c, o in rows]
+
+
+@register_tool(
+    "outreach.update",
+    "Update a contact's outreach state (status, thread, send dates, template); appends notes",
+    "write",
+)
+async def update_outreach(
+    contact_id: int, changes: dict[str, Any], note: str | None = None
+) -> dict[str, Any]:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    bad = set(changes) - set(OUTREACH_FIELDS)
+    if bad:
+        raise ValueError(f"cannot update {sorted(bad)}")
+    if "status" in changes and changes["status"] not in STATUSES:
+        raise ValueError(f"unknown status {changes['status']!r}")
+    async with AsyncSession(engine(), expire_on_commit=False) as s, s.begin():
+        o = (
+            await s.execute(select(Outreach).where(Outreach.contact_id == contact_id))
+        ).scalar_one_or_none()
+        if o is None:
+            o = Outreach(contact_id=contact_id)
+            s.add(o)
+        for k, v in changes.items():
+            if k in ("last_sent_at", "next_follow_up_at") and isinstance(v, str):
+                v = datetime.fromisoformat(v)
+            setattr(o, k, v)
+        if note:
+            stamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M")
+            o.notes = ((o.notes or "") + f"\n[{stamp}] {note}").strip()
+        o.updated_at = datetime.now(UTC)
+        await s.flush()
+        return outreach_dict(o) or {}
+
+
+@register_tool("outreach.sends_today", "How many real emails were sent today (local time)", "read")
+async def sends_today() -> int:
+    from sqlalchemy import text
+
+    midnight = datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0)
+    async with engine().connect() as conn:
+        n = (
+            await conn.execute(
+                text(
+                    "SELECT count(*) FROM idempotency WHERE key LIKE :p "
+                    "AND status = 'succeeded' AND created_at >= :m"
+                ),
+                {"p": SEND_KEY_PREFIX + "%", "m": midnight},
+            )
+        ).scalar_one()
+    return int(n)
+
+
+@register_tool("outreach.due_follow_ups", "Contacts whose next follow-up date has passed", "read")
+async def due_follow_ups(limit: int = 50) -> list[dict[str, Any]]:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    now = datetime.now(UTC)
+    async with AsyncSession(engine()) as s:
+        rows = (
+            await s.execute(
+                select(Contact, Outreach)
+                .join(Outreach, Outreach.contact_id == Contact.id)
+                .where(
+                    Outreach.status.in_(("sent", "follow_up_1")),
+                    Outreach.next_follow_up_at.is_not(None),
+                    Outreach.next_follow_up_at <= now,
+                    Contact.email.is_not(None),
+                )
+                .order_by(Outreach.next_follow_up_at)
+                .limit(limit)
+            )
+        ).all()
+        return [{"contact": contact_dict(c), "outreach": outreach_dict(o)} for c, o in rows]
+
+
+@register_tool(
+    "outreach.sent_threads", "Outreach rows awaiting a reply that have a Gmail thread", "read"
+)
+async def sent_threads(limit: int = 200) -> list[dict[str, Any]]:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    async with AsyncSession(engine()) as s:
+        rows = (
+            await s.execute(
+                select(Contact, Outreach)
+                .join(Outreach, Outreach.contact_id == Contact.id)
+                .where(Outreach.status.in_(("sent", "follow_up_1", "follow_up_2")))
+                .order_by(Outreach.last_sent_at.desc().nulls_last())
+                .limit(limit)
+            )
+        ).all()
+        return [{"contact": contact_dict(c), "outreach": outreach_dict(o)} for c, o in rows]
+
+
+def next_follow_up(sent_at: datetime, step: str, follow_up_days: list[int]) -> datetime | None:
+    """Follow-up dates count from the first send: e.g. [5, 10] -> day 5 and day 10."""
+    idx = {"sent": 0, "follow_up_1": 1}.get(step)
+    if idx is None or idx >= len(follow_up_days):
+        return None
+    prev = 0 if idx == 0 else follow_up_days[idx - 1]
+    return sent_at + timedelta(days=follow_up_days[idx] - prev)
