@@ -2,6 +2,12 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
+# "people at Helm.ai", "everyone from Zoox", "my contacts at Waymo", "the recruiters at Nuro"
+BATCH_PATTERN = (
+    r"\b(people|everyone|everybody|folks|contacts|employees|recruiters|engineers|managers|"
+    r"researchers|scientists|leads|persons)\s+(at|from|in|working at|who work at)\b"
+)
+
 
 class OutreachInput(BaseModel):
     contact_id: int | None = Field(
@@ -64,6 +70,12 @@ class OutreachInput(BaseModel):
         description="resume to attach instead of the template's default",
         json_schema_extra={"slot": "none"},
     )
+    batch: bool = Field(
+        False,
+        description="I asked to email several people at a company (e.g. 'people at Helm.ai'): "
+        "list them, I pick who, then one draft each",
+        json_schema_extra={"slot": "pattern", "pattern": BATCH_PATTERN},
+    )
     profile: str | None = Field(
         None,
         description="the person's LinkedIn profile PDF (path) or pasted profile text; optional",
@@ -75,7 +87,11 @@ class OutreachInput(BaseModel):
     @classmethod
     def need_someone(cls, v: str | None, info: ValidationInfo) -> str | None:
         if not (
-            v or info.data.get("contact") or info.data.get("contact_id") or info.data.get("email")
+            v
+            or info.data.get("contact")
+            or info.data.get("contact_id")
+            or info.data.get("email")
+            or info.data.get("batch")  # the people are picked from the company's contacts
         ):
             raise ValueError("no person given")
         return v
@@ -97,6 +113,7 @@ class OutreachResult(BaseModel):
     attachment: str | None = None
     thread_id: str | None = None
     status: str | None = None  # outreach status after this run
+    people: list[dict] = Field(default_factory=list)  # one result per person, for a batch
 
 
 # --- model-facing ---

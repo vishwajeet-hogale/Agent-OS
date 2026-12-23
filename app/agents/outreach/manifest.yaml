@@ -1,5 +1,5 @@
 name: outreach
-description: Cold email a person (from their LinkedIn PDF, or just their name, company and email), or follow up with a known contact; every send needs my approval
+description: Cold email a person (from their LinkedIn PDF, or just their name, company and email), or several of my contacts at one company (lists them, I pick who, one draft and resume each), or follow up with a known contact; every send needs my approval
 intents: [cold_email]
 input_schema: OutreachInput
 output_schema: OutreachResult
@@ -8,6 +8,7 @@ tools:
   - fs.read_text
   - contacts.upsert
   - contacts.find
+  - contacts.search
   - outreach.get
   - outreach.update
   - outreach.sends_today
@@ -21,10 +22,12 @@ tools:
 depends_on:
   resume_matcher: { resume_file: top_file }
 trigger: both
-keywords: [cold email, reach out, outreach, follow up with, linkedin, email this person, send an email to, write to]
+keywords: [cold email, reach out, outreach, follow up with, linkedin, email this person, send an email to, write to, email people at, email people from, mail people at, email my contacts at]
 examples:
   - "reach out to this person: ~/Downloads/Profile.pdf"
   - "cold email the recruiter in ~/Downloads/jane.pdf, her email is jane@acme.com"
   - "follow up with Ada Lovelace"
+  - "can we email people from Helm.ai?"
+  - "reach out to my contacts at Zoox, pick a resume for each"
   - "email Jane Doe at Acme, jane@acme.com, she leads their perception team"
   - "cold email sam@rivian.com, Sam Lee, Perception Engineer at Rivian, use my Perception resume"

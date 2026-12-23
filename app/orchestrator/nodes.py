@@ -189,8 +189,8 @@ class Nodes:
         last = recent.get("outreach") or {}
         if "contact_id" not in fields or not last.get("contact_id"):
             return
-        if any(current.get(k) for k in ("contact_id", "contact", "email", "profile")):
-            return
+        if any(current.get(k) for k in ("contact_id", "contact", "email", "profile", "batch")):
+            return  # this turn names its own person, or a company's people
         current["contact_id"] = last["contact_id"]
 
     def _fill(self, kind: str, extra: dict, state: OrchestratorState, texts: list[str]) -> Any:

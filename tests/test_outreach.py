@@ -880,3 +880,83 @@ async def test_follow_up_reuses_the_first_emails_resume(
     assert ev.payload["display"]["step"] == "follow-up 1"
     assert ev.payload["tool_args"]["attachment_path"] == first  # not Perception from the title
     assert "same as the first email" in ev.payload["display"]["resume"]
+
+
+def test_parse_selection():
+    from app.agents.outreach.graph import parse_selection
+
+    rows = [{"status": "new"}, {"status": "sent"}, {"status": "new"}, {"status": "replied"}]
+    assert parse_selection("1, 3", rows) == [0, 2]
+    assert parse_selection("2-4", rows) == [1, 2, 3]
+    assert parse_selection("all", rows) == [0, 1, 2, 3]
+    assert parse_selection("new", rows) == [0, 2]
+    assert parse_selection("9", rows) == [] and parse_selection("", rows) == []
+
+
+async def test_email_people_at_a_company_one_draft_and_resume_each(
+    fake_llm, gateway_factory, pg_engine, coldmail, tmp_path
+):
+    """'email people at Lumen': list them, I pick, one role question, then a card per person
+    with a resume picked for that person."""
+    from app.streaming.events import Progress
+    from app.tools.db_tools import upsert_contact
+
+    fake_llm.handler = handler
+    gw = gateway_factory()
+    graph = outreach_graph(gw, pg_engine, dry_run=False, resume=resume_folder(tmp_path))
+    people = [
+        ("Ann Kim", "ann@lumen.ai", "Perception Engineer"),
+        ("Bo Park", "bo@lumen.ai", "Recruiter"),
+        ("Cy Diaz", "cy@lumen.ai", "ML Platform Engineer"),
+    ]
+    for name, email, title in people:
+        await upsert_contact({"name": name, "email": email, "company": "Lumen AI", "title": title})
+    await upsert_contact({"name": "Di Wu", "email": "di@other.com", "company": "Other"})
+
+    _, events = await run(graph, gw, pg_engine, "b1", {"batch": True, "company": "Lumen"})
+    (q,) = [e for e in events if isinstance(e, ApprovalNeeded)]
+    question = q.payload["question"]
+    assert "People at Lumen" in question and "Di Wu" not in question
+    assert "1. Ann Kim · Perception Engineer · not contacted" in question
+
+    _, events = await run(graph, gw, pg_engine, "b1", resume="1, 3")
+    (q,) = [e for e in events if isinstance(e, ApprovalNeeded)]
+    assert "Which role at Lumen AI are these 2 email(s) about" in q.payload["question"]
+
+    _, events = await run(graph, gw, pg_engine, "b1", resume="")  # skip: go by their titles
+    ev = await first_approval(events)
+    assert ev.payload["tool_args"]["to"] == "ann@lumen.ai"
+    assert ev.payload["tool_args"]["attachment_path"].endswith("VishwajeetHogalePerception.pdf")
+    assert any(isinstance(e, Progress) and e.message == "person 1 of 2: Ann Kim" for e in events)
+    dec = await Approvals(pg_engine).decide(ev.payload["approval_id"], "approved")
+
+    _, events = await run(graph, gw, pg_engine, "b1", resume=dec)
+    ev = await first_approval(events)  # the next person, without asking again
+    assert ev.payload["tool_args"]["to"] == "cy@lumen.ai"
+    assert ev.payload["tool_args"]["attachment_path"].endswith("VishwajeetHogaleInfra.pdf")
+    dec = await Approvals(pg_engine).decide(ev.payload["approval_id"], "rejected")
+
+    out, _ = await run(graph, gw, pg_engine, "b1", resume=dec)
+    assert out.status == "ok"
+    assert [c["to"] for c in coldmail] == ["ann@lumen.ai"]  # only the approved one
+    text = summarize(out.result)
+    assert text.startswith("People at Lumen AI:")
+    assert (
+        "Sent the first email to Ann Kim" in text
+        and "you rejected the first email to Cy Diaz" in text
+    )
+
+
+async def test_email_people_at_a_company_with_no_contacts(
+    fake_llm, gateway_factory, pg_engine, coldmail
+):
+    fake_llm.handler = handler
+    gw = gateway_factory()
+    graph = outreach_graph(gw, pg_engine, dry_run=False)
+    out, events = await run(graph, gw, pg_engine, "b2", {"batch": True, "company": "Nowhere"})
+    assert out.status == "ok" and not [e for e in events if isinstance(e, ApprovalNeeded)]
+    assert "no contacts at Nowhere" in summarize(out.result)
+
+    # the company filed under the person (small models do this): still the company
+    out, _ = await run(graph, gw, pg_engine, "b3", {"batch": True, "contact": "Elsewhere"})
+    assert "no contacts at Elsewhere" in summarize(out.result)

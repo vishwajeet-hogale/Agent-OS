@@ -38,6 +38,12 @@ LINKEDIN_RE = re.compile(r"(?:https?://)?(?:www\.)?linkedin\.com/in/[A-Za-z0-9_-
 SEND_TOOL = "coldmail.send_email"
 # outreach status -> the next step, if any
 MAX_REVISIONS = 8
+BATCH_LIST = 30  # people shown when I ask to email a company's people
+# recruiters and HR: their title says nothing about which resume fits
+NON_TECH_TITLE = re.compile(
+    r"recruit|talent|sourc|human resources|\bhr\b|people (ops|partner)|university|campus|hiring",
+    re.I,
+)
 
 
 class Edit(BaseModel):
@@ -68,6 +74,10 @@ class State(TypedDict, total=False):
     resume: dict  # {path, variant, reason} picked for this person
     revisions: int
     result: dict
+    # emailing several people at a company: who is left, the batch, and each person's result
+    queue: list[int]
+    batch: dict  # {company, job}
+    people: list[dict]
 
 
 def decide_step(
@@ -584,9 +594,11 @@ def build_graph(ctx: AgentContext, checkpointer=None):
                     "reason": "same as the first email",
                 }
             }
-        job = await job_text(inp, config)
+        batch = state.get("batch") or {}
+        job = batch.get("job") if batch else await job_text(inp, config)
         if (
             job is None
+            and not batch
             and step == "reach_out"
             and not inp.scheduled
             and not (inp.resume or inp.resume_file)
@@ -767,15 +779,20 @@ def build_graph(ctx: AgentContext, checkpointer=None):
             return pick(m[0], f"their title mentions {m[1]}")
         if facts and (m := resume_pick.by_focus(facts, found, rc)):
             return pick(m[0], f"what they do mentions {m[1]}")
+        # their title and what they do, by keywords + meaning (a recruiter's title says nothing)
+        about_them = " ".join(
+            x for x in (title if not NON_TECH_TITLE.search(title) else "", facts) if x
+        )
+        if about_them and (
+            v := await search_pick(
+                f"{about_them} at {company}", resume_pick.eligible(found, rc), found, config
+            )
+        ):
+            why = "closest to their title" if title and not facts else "closest to what they do"
+            return pick(v, f"{why} (keywords + meaning)")
         sector = resume_pick.sector_of(company, settings.sectors)
         if sector and (v := rc.sector_focus.get(sector)) in found:
             return pick(v, f"{company} is in {sector.replace('_', ' ')}")
-        if facts and (
-            v := await search_pick(
-                f"{title} at {company}. {facts}", resume_pick.eligible(found, rc), found, config
-            )
-        ):
-            return pick(v, "closest to what they do")
         if rc.default in found:
             return pick(rc.default, "default (nothing more specific matched)")
         return None
@@ -843,6 +860,142 @@ def build_graph(ctx: AgentContext, checkpointer=None):
             log.info("personal line dropped: not supported by the facts")
             return None
         return line or None
+
+    # ----- several people at a company --------------------------------------------------
+
+    def start_route(state: State) -> str:
+        inp = OutreachInput.model_validate(state["input"])
+        one_person = inp.contact_id is not None or inp.email or (inp.profile or "").strip()
+        return "choose_people" if inp.batch and not one_person else "resolve"
+
+    async def choose_people(state: State, config: RunnableConfig) -> dict:
+        """List my contacts at the company and ask who to email."""
+        inp = OutreachInput.model_validate(state["input"])
+        # a small model may file "Zoox" under the person; with no person in a batch, it's the company
+        company = (inp.company or inp.contact or "").strip()
+        if not company:
+            company = str(
+                interrupt(
+                    {
+                        "kind": "question",
+                        "question": "Which company's people should I email? (Enter to stop)",
+                    }
+                )
+            ).strip()
+            if not company:
+                return {"skip_reason": "no company given"}
+        args = {"company": company, "limit": BATCH_LIST}
+        found = await tools.call(
+            "contacts.search", {**args, "title": inp.title} if inp.title else args, config=config
+        )
+        if inp.title and not found["total"]:  # "the recruiters at X": none, so show everyone
+            found = await tools.call("contacts.search", args, config=config)
+        rows = found["contacts"]
+        if not rows:
+            return {
+                "skip_reason": f"you have no contacts at {company} yet; add one with "
+                f'"reach out to <name> at {company}, <email>"'
+            }
+        listing = "\n".join(
+            f"{i}. {c['name']} · {c.get('title') or 'no title'} · {people_status(c)}"
+            for i, c in enumerate(rows, 1)
+        )
+        more = f" (showing {len(rows)} of {found['total']})" if found["total"] > len(rows) else ""
+        answer = str(
+            interrupt(
+                {
+                    "kind": "question",
+                    "question": f"People at {company}{more}:\n{listing}\n\nWho should I email? "
+                    'Numbers (1,3,5 or 2-4), "all", or "new" for the ones not emailed yet. '
+                    "Each gets their own draft and resume, and waits for your approval. "
+                    "(Enter to stop)",
+                }
+            )
+        )
+        picked = parse_selection(answer, rows)
+        if not picked:
+            return {"skip_reason": "nobody picked"}
+        return {
+            "queue": [rows[i]["id"] for i in picked],
+            "batch": {"company": rows[picked[0]].get("company") or company, "job": None},
+            "people": [],
+        }
+
+    def after_choose(state: State) -> str:
+        return "finish" if state.get("skip_reason") else "ask_role"
+
+    async def ask_role(state: State, config: RunnableConfig) -> dict:
+        """One question for the whole batch: the role, so each resume fits it and the person."""
+        inp = OutreachInput.model_validate(state["input"])
+        batch = dict(state["batch"])
+        job = await job_text(inp, config)
+        if job is None and settings.outreach.resume.enabled:
+            n = len(state.get("queue") or [])
+            answer = str(
+                interrupt(
+                    {
+                        "kind": "question",
+                        "question": f"Which role at {batch['company']} are these {n} email(s) "
+                        "about? I'll pick each person's resume from it and their title. "
+                        'e.g. "Perception ML Engineer", or paste the job description or a path '
+                        "to it. (Enter to skip: I'll go by each person's title)",
+                    }
+                )
+            ).strip()
+            job = await job_text(inp.model_copy(update={"job": answer}), config) if answer else ""
+        batch["job"] = job or ""
+        return {"batch": batch}
+
+    async def next_person(state: State, config: RunnableConfig) -> dict:
+        """Load the next person and clear what belonged to the one before."""
+        inp = OutreachInput.model_validate(state["input"])
+        queue = list(state.get("queue") or [])
+        cid = queue.pop(0)
+        got = await tools.call("outreach.get", {"contact_id": cid}, config=config)
+        n = len(state.get("people") or []) + 1
+        total = n + len(queue)
+        emit_custom(
+            {"type": "progress", "message": f"person {n} of {total}: {got['contact']['name']}"}
+        )
+        return {
+            "queue": queue,
+            "contact": got["contact"],
+            "outreach": got["outreach"] or {},
+            "profile": {"template_hint": inp.template} if inp.template else {},
+            "skip_reason": "",
+            "step": "",
+            "draft": {},
+            "decision": {},
+            "resume": {},
+            "revisions": 0,
+            "result": {},
+        }
+
+    def after_finish(state: State) -> str:
+        return "collect" if state.get("batch") else END
+
+    async def collect(state: State) -> dict:
+        """Keep this person's result; go on to the next one, or wrap up the batch."""
+        people = [*(state.get("people") or []), state.get("result") or {}]
+        queue = list(state.get("queue") or [])
+        if (state.get("result") or {}).get("action") == "limit":
+            queue = []  # the daily limit stops the rest too
+        if queue:
+            return {"people": people, "queue": queue}
+        actions = [p.get("action") for p in people]
+        overall = next(
+            (a for a in ("sent", "dry_run", "rejected", "limit", "failed") if a in actions),
+            "skipped",
+        )
+        r = OutreachResult(
+            action=overall,  # type: ignore[arg-type]
+            company=state["batch"]["company"],
+            people=people,
+        )
+        return {"people": people, "queue": [], "result": r.model_dump()}
+
+    def after_collect(state: State) -> str:
+        return "next_person" if state.get("queue") else END
 
     # ----- approval & send --------------------------------------------------------------
 
@@ -1067,9 +1220,16 @@ def build_graph(ctx: AgentContext, checkpointer=None):
         ("revise", revise),
         ("send", send),
         ("finish", finish),
+        ("choose_people", choose_people),
+        ("ask_role", ask_role),
+        ("next_person", next_person),
+        ("collect", collect),
     ]:
         g.add_node(name, fn)
-    g.add_edge(START, "resolve")
+    g.add_conditional_edges(START, start_route, ["choose_people", "resolve"])
+    g.add_conditional_edges("choose_people", after_choose, ["finish", "ask_role"])
+    g.add_edge("ask_role", "next_person")
+    g.add_edge("next_person", "decide")
     g.add_edge("resolve", "decide")
     g.add_conditional_edges("decide", after_decide, ["finish", "ensure_email"])
     g.add_conditional_edges("ensure_email", after_email, ["finish", "decide", "ensure_details"])
@@ -1079,12 +1239,17 @@ def build_graph(ctx: AgentContext, checkpointer=None):
     g.add_conditional_edges("approve", after_approve, ["send", "revise", "finish"])
     g.add_edge("revise", "approve")
     g.add_edge("send", "finish")
-    g.add_edge("finish", END)
+    g.add_conditional_edges("finish", after_finish, ["collect", END])
+    g.add_conditional_edges("collect", after_collect, ["next_person", END])
     return g.compile(checkpointer=checkpointer, name=NAME)
 
 
 def summarize(result: dict) -> str:
     r = OutreachResult.model_validate(result)
+    if r.people:
+        lines = [f"People at {r.company}:"]
+        lines += [f"- {summarize(p)}" for p in r.people]
+        return "\n".join(lines)
     who = r.name or "the contact"
     if r.company:
         who += f" ({r.company})"
@@ -1107,6 +1272,32 @@ def summarize(result: dict) -> str:
     if r.action == "skipped":
         return f"Nothing to send to {who}: {r.reason}."
     return f"Sending to {who} failed: {r.reason}"
+
+
+def people_status(c: dict) -> str:
+    from app.agents.contact_finder.graph import STATUS_LABEL
+
+    label = STATUS_LABEL.get(c.get("status") or "new", c.get("status") or "new")
+    if c.get("last_sent_at"):
+        label += f" {str(c['last_sent_at'])[:10]}"
+    return label if c.get("email") else label + " · no email"
+
+
+def parse_selection(answer: str, rows: list[dict]) -> list[int]:
+    """'1,3, 5-7' / 'all' / 'new' -> row indexes (0-based), in list order, no repeats."""
+    a = answer.strip().lower()
+    if not a:
+        return []
+    if a in ("all", "everyone", "all of them"):
+        return list(range(len(rows)))
+    if a in ("new", "not contacted", "not emailed"):
+        return [i for i, c in enumerate(rows) if (c.get("status") or "new") == "new"]
+    out: list[int] = []
+    for lo, hi in re.findall(r"(\d+)(?:\s*-\s*(\d+))?", a):
+        for n in range(int(lo), int(hi or lo) + 1):
+            if 1 <= n <= len(rows) and n - 1 not in out:
+                out.append(n - 1)
+    return out
 
 
 def parse_when(value: Any) -> datetime | None:
