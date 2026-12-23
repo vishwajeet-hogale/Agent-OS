@@ -699,6 +699,11 @@ async def test_picks_resume_for_the_person_and_renames_it(
     assert args["attachment_path"].endswith("VishwajeetHogalePerception.pdf")
     assert args["attachment_name"] == "VishwajeetHogaleRivian.pdf"
     assert "title mentions perception" in ev.payload["display"]["resume"]
+    from app.streaming.events import Progress, StageStart
+
+    assert any(isinstance(e, StageStart) and e.node == "pick_resume" for e in events)
+    notes = [e.message for e in events if isinstance(e, Progress)]
+    assert any(n.startswith("resume: VishwajeetHogalePerception.pdf (their title") for n in notes)
     assert ev.payload["display"]["category"] == "Computer Vision & Deep Learning"
     dec = await Approvals(pg_engine).decide(ev.payload["approval_id"], "approved")
     out, _ = await run(graph, gw, pg_engine, "r1", resume=dec)

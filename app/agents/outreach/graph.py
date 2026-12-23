@@ -22,7 +22,7 @@ from pydantic import BaseModel
 from app.agents.context import AgentContext
 from app.agents.outreach import resume_pick
 from app.agents.outreach.schemas import OutreachInput, OutreachResult, ParsedProfile
-from app.llm.gateway import STRUCTURED_TAG
+from app.llm.gateway import STRUCTURED_TAG, emit_custom
 from app.llm.structured import StructuredOutputError, structured
 from app.observability.redact import Sealed, without_tracing
 from app.prompts import load_prompt
@@ -65,6 +65,7 @@ class State(TypedDict, total=False):
     skip_reason: str
     draft: dict
     decision: dict
+    resume: dict  # {path, variant, reason} picked for this person
     revisions: int
     result: dict
 
@@ -561,7 +562,26 @@ def build_graph(ctx: AgentContext, checkpointer=None):
         return {"contact": up["contact"]}
 
     def after_details(state: State) -> str:
-        return "finish" if state.get("skip_reason") else "draft"
+        return "finish" if state.get("skip_reason") else "pick_resume"
+
+    async def pick_resume(state: State, config: RunnableConfig) -> dict:
+        """Pick the resume for this person from my resume folders (shown as its own step)."""
+        inp = OutreachInput.model_validate(state["input"])
+        got = await choose_resume(state["contact"], state.get("profile") or {}, inp, config)
+        if got is None:
+            emit_custom({"type": "progress", "message": "resume: the template's default"})
+            return {"resume": {}}
+        sent_as = resume_pick.attachment_name(
+            settings.outreach.resume.rename, state["contact"].get("company"), got.path
+        )
+        emit_custom(
+            {
+                "type": "progress",
+                "message": f"resume: {got.path.name} ({got.reason})"
+                + (f", sent as {sent_as}" if sent_as and sent_as != got.path.name else ""),
+            }
+        )
+        return {"resume": {"path": str(got.path), "variant": got.variant, "reason": got.reason}}
 
     def after_draft(state: State) -> str:
         return "finish" if state.get("skip_reason") else "approve"
@@ -571,8 +591,8 @@ def build_graph(ctx: AgentContext, checkpointer=None):
         outreach = state.get("outreach") or {}
         profile = state.get("profile") or {}
         cats = [c["category"] for c in await categories(config)]
-        inp = OutreachInput.model_validate(state["input"])
-        resume = await choose_resume(contact, profile, inp, config)
+        r = state.get("resume") or {}
+        resume = resume_pick.Pick(Path(r["path"]), r["variant"], r["reason"]) if r else None
         resume_hint = settings.outreach.resume.template_for.get(resume.variant) if resume else None
         category = (
             pick_category(profile.get("template_hint"), cats)
@@ -954,6 +974,7 @@ def build_graph(ctx: AgentContext, checkpointer=None):
         ("decide", decide),
         ("ensure_email", ensure_email),
         ("ensure_details", ensure_details),
+        ("pick_resume", pick_resume),
         ("draft", draft),
         ("approve", approve),
         ("revise", revise),
@@ -965,7 +986,8 @@ def build_graph(ctx: AgentContext, checkpointer=None):
     g.add_edge("resolve", "decide")
     g.add_conditional_edges("decide", after_decide, ["finish", "ensure_email"])
     g.add_conditional_edges("ensure_email", after_email, ["finish", "decide", "ensure_details"])
-    g.add_conditional_edges("ensure_details", after_details, ["finish", "draft"])
+    g.add_conditional_edges("ensure_details", after_details, ["finish", "pick_resume"])
+    g.add_edge("pick_resume", "draft")
     g.add_conditional_edges("draft", after_draft, ["finish", "approve"])
     g.add_conditional_edges("approve", after_approve, ["send", "revise", "finish"])
     g.add_edge("revise", "approve")
