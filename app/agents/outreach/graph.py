@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, TypedDict
 
@@ -70,28 +70,78 @@ class State(TypedDict, total=False):
 
 
 def decide_step(
-    outreach: dict | None, now: datetime, *, manual: bool = False, asked_now: bool = False
+    outreach: dict | None,
+    now: datetime,
+    *,
+    manual: bool = False,
+    asked_now: bool = False,
+    want: str | None = None,
+    again_days: int = 7,
 ) -> tuple[str | None, str]:
     """(step, reason). Pure function of the stored state, so it is easy to test.
 
-    `manual` (I asked in chat): a follow-up with no scheduled date is allowed; a scheduled
-    date in the future still wins, unless `asked_now` (I said "now"/"today"). Scheduled runs
-    only ever send what is due. A reply or a closed thread always stops it.
+    Scheduled runs (manual=False) only send a follow-up that is due. When I ask in chat:
+    - `want="follow_up"`: the next follow-up; a future date stops it unless `asked_now`.
+    - `want="reach_out"`: a fresh first email, but only `again_days` after the last email.
+    - no preference: the follow-up if it is due (or `asked_now`), else a fresh first email if
+      `again_days` have passed, else nothing (the reason gives both dates).
+    A reply or a closed thread always stops it.
     """
-    status = (outreach or {}).get("status") or "new"
-    step = NEXT_STEP.get(status)
-    if step is None:
+    o = outreach or {}
+    status = o.get("status") or "new"
+    if status == "new":
+        return "reach_out", ""
+    if status not in NEXT_STEP and status != "follow_up_2":
         return None, f"status is {status}: nothing more to send"
-    if step != "reach_out":
-        due = (outreach or {}).get("next_follow_up_at")
-        if due is None:
-            if manual:
-                return step, ""
+    follow = NEXT_STEP.get(status)  # None after follow-up 2
+    due_raw = o.get("next_follow_up_at")
+    due_at = (
+        (datetime.fromisoformat(due_raw) if isinstance(due_raw, str) else due_raw)
+        if due_raw
+        else None
+    )
+    follow_ok = follow is not None and (
+        (due_at is not None and due_at <= now) or (manual and (asked_now or due_at is None))
+    )
+    if not manual:
+        if follow is None:
+            return None, "both follow-ups were sent"
+        if due_at is None:
             return None, "no follow-up is scheduled"
-        due_at = datetime.fromisoformat(due) if isinstance(due, str) else due
-        if due_at > now and not (manual and asked_now):
-            return None, f"next follow-up is not due until {due_at.date().isoformat()}"
-    return step, ""
+        return (
+            (follow, "")
+            if due_at <= now
+            else (None, f"next follow-up is not due until {due_at.date().isoformat()}")
+        )
+
+    last = o.get("last_sent_at")
+    last_at = (datetime.fromisoformat(last) if isinstance(last, str) else last) if last else None
+    again_at = last_at + timedelta(days=again_days) if last_at else None
+    again_ok = again_at is not None and again_at <= now
+    if want == "follow_up":
+        if follow is None:
+            return None, "both follow-ups were sent" + _again_hint(again_at, now)
+        if follow_ok:
+            return follow, ""
+        return None, f"next follow-up is not due until {due_at.date().isoformat()}"  # type: ignore[union-attr]
+    if want == "reach_out" or follow is None or not follow_ok:
+        if again_ok:
+            return "reach_out", ""
+        if again_at is None:
+            return None, "no date of the last email is on record, so I can't tell if 7 days passed"
+        why = f"last emailed {last_at.date().isoformat()}; you can reach out again on {again_at.date().isoformat()}"  # type: ignore[union-attr]
+        if want != "reach_out" and follow is not None and due_at is not None:
+            why += f" (next follow-up is due {due_at.date().isoformat()})"
+        return None, why
+    return follow, ""
+
+
+def _again_hint(again_at: datetime | None, now: datetime) -> str:
+    if again_at is None:
+        return ""
+    if again_at <= now:
+        return '; say "reach out" to send a fresh first email'
+    return f"; you can reach out again on {again_at.date().isoformat()}"
 
 
 GENERIC = frozenset(
@@ -428,10 +478,22 @@ def build_graph(ctx: AgentContext, checkpointer=None):
                 )
                 return {"outreach": updated, "skip_reason": "they already replied"}
         inp = OutreachInput.model_validate(state["input"])
-        step, reason = decide_step(
-            outreach, datetime.now(UTC), manual=not inp.scheduled, asked_now=inp.now
+        want = (
+            "follow_up"
+            if inp.want_follow_up and not inp.want_reach_out
+            else "reach_out"
+            if inp.want_reach_out and not inp.want_follow_up
+            else None
         )
-        if step is None and not inp.scheduled and "not due until" in reason:
+        step, reason = decide_step(
+            outreach,
+            datetime.now(UTC),
+            manual=not inp.scheduled,
+            asked_now=inp.now,
+            want=want,
+            again_days=settings.outreach.reach_out_again_days,
+        )
+        if step is None and not inp.scheduled and reason.startswith("next follow-up is not due"):
             reason += ' (say "follow up now" to send it today)'
         if step is None:
             return {"skip_reason": reason}
@@ -692,7 +754,10 @@ def build_graph(ctx: AgentContext, checkpointer=None):
         }
         if d.get("attachment_name"):
             tool_args["attachment_name"] = d["attachment_name"]
-        thread_id = (state.get("outreach") or {}).get("gmail_thread_id")
+        # a (fresh) first email starts a new thread
+        thread_id = (
+            None if step == "reach_out" else (state.get("outreach") or {}).get("gmail_thread_id")
+        )
         label = {
             "reach_out": "first email",
             "follow_up_1": "follow-up 1",
@@ -804,7 +869,9 @@ def build_graph(ctx: AgentContext, checkpointer=None):
                     "limit",
                     f"daily limit reached ({sent_today}/{settings.outreach.max_sends_per_day})",
                 )
-        key = f"send:{contact['id']}:{step}"
+        # one send per step per state: a retry can't double-send, a fresh reach-out later can
+        prev = (state.get("outreach") or {}).get("last_sent_at") or "first"
+        key = f"send:{contact['id']}:{step}:{prev}"
         if dry:  # dry runs never block the real send later
             key = f"dry:{key}:{dec.get('approval_id')}"
         try:
@@ -841,11 +908,18 @@ def build_graph(ctx: AgentContext, checkpointer=None):
             "next_follow_up_at": nxt.isoformat() if nxt else None,
             "category": state["draft"]["category"],
             "template": "reach_out" if step == "reach_out" else "follow_up",
-            "gmail_thread_id": outreach.get("gmail_thread_id") or res.get("thread_id"),
+            "gmail_thread_id": res.get("thread_id")
+            if step == "reach_out"
+            else outreach.get("gmail_thread_id") or res.get("thread_id"),
         }
         updated = await tools.call(
             "outreach.update",
-            {"contact_id": cid, "changes": changes, "note": f"sent {step}"},
+            {
+                "contact_id": cid,
+                "changes": changes,
+                "note": f"sent {step}"
+                + (" (again)" if step == "reach_out" and outreach.get("last_sent_at") else ""),
+            },
             config=config,
         )
         return {

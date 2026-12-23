@@ -133,6 +133,7 @@ class OutreachSettings(BaseModel):
     dry_run: bool = True
     max_sends_per_day: int = 15
     follow_up_days: list[int] = [5, 10]
+    reach_out_again_days: int = 7  # a fresh first email to someone already emailed, after this
     resume: ResumePickSettings = Field(default_factory=ResumePickSettings)
 
 

@@ -755,3 +755,78 @@ def test_follow_up_now_overrides_the_date_only_when_i_ask():
     assert decide_step(o, now, manual=False, asked_now=True)[0] is None  # scheduler: never early
     replied = {"status": "replied", "next_follow_up_at": None}
     assert decide_step(replied, now, manual=True, asked_now=True)[0] is None
+
+
+def test_reach_out_again_after_seven_days():
+    from datetime import UTC, datetime
+
+    now = datetime(2026, 12, 30, 12, tzinfo=UTC)
+    recent = {
+        "status": "sent",
+        "last_sent_at": "2026-12-27T10:00:00+00:00",
+        "next_follow_up_at": "2027-01-01T10:00:00+00:00",
+    }
+    old = {**recent, "last_sent_at": "2026-12-20T10:00:00+00:00"}
+    done = {
+        "status": "follow_up_2",
+        "last_sent_at": "2026-12-01T10:00:00+00:00",
+        "next_follow_up_at": None,
+    }
+
+    # "reach out": only 7+ days after the last email
+    step, why = decide_step(recent, now, manual=True, want="reach_out")
+    assert step is None and "reach out again on 2027-01-03" in why
+    assert decide_step(old, now, manual=True, want="reach_out")[0] == "reach_out"
+    # "email X": follow-up not due + 7 days passed -> fresh first email; under 7 -> both dates
+    assert decide_step(old, now, manual=True)[0] == "reach_out"
+    step, why = decide_step(recent, now, manual=True)
+    assert step is None and "2027-01-03" in why and "follow-up is due 2027-01-01" in why
+    # a due follow-up comes first when I don't say which
+    due = {**old, "next_follow_up_at": "2026-12-29T10:00:00+00:00"}
+    assert decide_step(due, now, manual=True)[0] == "follow_up_1"
+    # the sequence is over: reach out again after 7 days
+    assert decide_step(done, now, manual=True)[0] == "reach_out"
+    assert "reach out" in decide_step(done, now, manual=True, want="follow_up")[1]
+    # never to someone who replied; the scheduler never sends a reach-out by itself
+    assert decide_step({**old, "status": "replied"}, now, manual=True, want="reach_out")[0] is None
+    assert decide_step(done, now)[0] is None
+    assert decide_step({**old, "last_sent_at": None}, now, manual=True, want="reach_out")[0] is None
+
+
+async def test_fresh_reach_out_is_sent_and_tracked(fake_llm, gateway_factory, pg_engine, coldmail):
+    from datetime import UTC, datetime, timedelta
+
+    from app.tools.db_tools import update_outreach, upsert_contact
+
+    fake_llm.handler = handler
+    gw = gateway_factory()
+    graph = outreach_graph(gw, pg_engine, dry_run=False)
+    c = await upsert_contact(
+        {"name": "Ann Kim", "email": "ann@beta.io", "company": "Beta", "title": "ML Lead"}
+    )
+    cid = c["contact"]["id"]
+    sent_at = datetime.now(UTC) - timedelta(days=9)
+    await update_outreach(
+        cid,
+        {
+            "status": "sent",
+            "last_sent_at": sent_at.isoformat(),
+            "gmail_thread_id": "old",
+            "next_follow_up_at": (datetime.now(UTC) + timedelta(days=3)).isoformat(),
+        },
+    )
+    _, events = await run(graph, gw, pg_engine, "ra1", {"contact_id": cid, "want_reach_out": True})
+    ev = await first_approval(events)
+    assert (
+        ev.payload["display"]["step"] == "first email"
+        and ev.payload["display"]["thread_id"] is None
+    )
+    dec = await Approvals(pg_engine).decide(ev.payload["approval_id"], "approved")
+    out, _ = await run(graph, gw, pg_engine, "ra1", resume=dec)
+    assert out.status == "ok" and out.result["action"] == "sent" and len(coldmail) == 1
+    status, thread, _, notes = await outreach_row(pg_engine)
+    assert status == "sent" and thread == "th1" and "sent reach_out (again)" in notes
+
+    # straight after: under 7 days, so no second reach-out
+    out, _ = await run(graph, gw, pg_engine, "ra2", {"contact_id": cid, "want_reach_out": True})
+    assert out.result["action"] == "skipped" and "reach out again on" in out.result["reason"]

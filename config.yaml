@@ -77,6 +77,7 @@ outreach:
   dry_run: true                    # render and log, never send
   max_sends_per_day: 15
   follow_up_days: [5, 10]
+  reach_out_again_days: 7         # "reach out" to someone already emailed: only this long after the last email
   resume:                         # which resume from paths.resumes each cold email attaches
     enabled: true
     folders: [~/Desktop/JobHunt/Resumes, ~/Desktop/JobHunt/Downloaded]   # earlier folder wins a name clash

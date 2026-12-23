@@ -41,6 +41,19 @@ class OutreachInput(BaseModel):
             "pattern": r"\b(now|right now|today|right away|asap|immediately|anyway|already)\b",
         },
     )
+    want_reach_out: bool = Field(
+        False,
+        description="I asked to reach out (a fresh first email), not to follow up",
+        json_schema_extra={
+            "slot": "pattern",
+            "pattern": r"\b(reach(ing)?[\s-]out|first email|fresh email|new email|cold[\s-]?e?mail)\b",
+        },
+    )
+    want_follow_up: bool = Field(
+        False,
+        description="I asked to follow up",
+        json_schema_extra={"slot": "pattern", "pattern": r"\bfollow(ing)?[\s-]?ups?\b"},
+    )
     resume_file: str | None = Field(
         None,
         description="resume to attach instead of the template's default",
