@@ -4,6 +4,7 @@ the answer streamed token by token, and inline prompts for interrupts."""
 from __future__ import annotations
 
 import json
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -193,7 +194,7 @@ class TuiSink:
     def ask_interrupt(self, event: ApprovalNeeded) -> str:
         question = event.payload.get("question") or event.payload.get("message") or event.kind
         self.console.print(Panel(str(question), title=f"{event.agent} needs input", style="yellow"))
-        return self.console.input("[bold yellow]answer ›[/] ")
+        return read_input(self.console, "[bold yellow]answer ›[/] ")
 
     def print_tools(self) -> None:
         if not self.view.tools:
@@ -313,11 +314,52 @@ def ask_approval(console: Console, revisable: bool = False) -> str:
             return choices[ans[:1]]
 
 
+PASTE_START, PASTE_END = "\x1b[200~", "\x1b[201~"
+FENCE = '"""'
+
+
+def read_input(console: Console, prompt: str, line_reader=input) -> str:
+    """One answer that may span lines. A paste with line breaks (a job description) arrives
+    whole: the terminal's bracketed-paste markers say where it starts and ends. Without them,
+    type \"\"\" , paste, then \"\"\" again on its own line."""
+    tty = sys.stdin.isatty() and sys.stdout.isatty()
+    if tty:
+        sys.stdout.write("\x1b[?2004h")  # ask the terminal to mark pastes
+        sys.stdout.flush()
+    try:
+        line = console.input(prompt)
+        if PASTE_START in line:
+            parts = [line]
+            while PASTE_END not in parts[-1]:
+                try:
+                    parts.append(line_reader())
+                except EOFError:
+                    break
+            line = "\n".join(parts)
+        elif line.strip() == FENCE:
+            parts = []
+            while True:
+                try:
+                    nxt = line_reader()
+                except EOFError:
+                    break
+                if nxt.strip() == FENCE:
+                    break
+                parts.append(nxt)
+            line = "\n".join(parts)
+        return line.replace(PASTE_START, "").replace(PASTE_END, "")
+    finally:
+        if tty:
+            sys.stdout.write("\x1b[?2004l")
+            sys.stdout.flush()
+
+
 def ask_instruction(console: Console) -> str:
     """What should the agent change? (empty = back to the choices)"""
-    return console.input(
+    return read_input(
+        console,
         "[bold cyan]What should change?[/] [dim](e.g. shorter, mention my Bosch eval work, "
-        "warmer subject)[/] › "
+        "warmer subject)[/] › ",
     ).strip()
 
 

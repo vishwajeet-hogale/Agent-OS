@@ -67,7 +67,7 @@ async def _chat(settings: Settings, secrets: Secrets, thread: str | None, hide: 
     from app.bootstrap import open_app
     from app.graphs import CHAT_GRAPH, build_named_graph
     from app.runtime import new_id
-    from app.ui.tui import TuiSink
+    from app.ui.tui import TuiSink, read_input
 
     async with open_app(settings, secrets) as app:
         health = await app.gateway.healthy()
@@ -86,7 +86,7 @@ async def _chat(settings: Settings, secrets: Secrets, thread: str | None, hide: 
         private = False
         while True:
             try:
-                text = (await asyncio.to_thread(console.input, "[bold]› [/]")).strip()
+                text = (await asyncio.to_thread(read_input, console, "[bold]› [/]")).strip()
             except (EOFError, KeyboardInterrupt):
                 break
             if not text:
