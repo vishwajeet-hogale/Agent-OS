@@ -743,3 +743,15 @@ def test_old_mail_from_their_address_is_not_a_reply():
     assert not is_reply(mine, "me7@gmail.com", sent, "t1")  # only my email in the thread
     assert is_reply({**mine, "message_count": 2}, "me7@gmail.com", sent, "t1")
     assert not is_reply(new, "me7@gmail.com", None, None)  # no send on record: can't tell
+
+
+def test_follow_up_now_overrides_the_date_only_when_i_ask():
+    from datetime import UTC, datetime
+
+    now = datetime(2026, 12, 23, tzinfo=UTC)
+    o = {"status": "sent", "next_follow_up_at": "2026-12-27T23:43:18+00:00"}
+    assert decide_step(o, now, manual=True)[0] is None  # "email them": not due yet
+    assert decide_step(o, now, manual=True, asked_now=True)[0] == "follow_up_1"
+    assert decide_step(o, now, manual=False, asked_now=True)[0] is None  # scheduler: never early
+    replied = {"status": "replied", "next_follow_up_at": None}
+    assert decide_step(replied, now, manual=True, asked_now=True)[0] is None

@@ -33,6 +33,14 @@ class OutreachInput(BaseModel):
     scheduled: bool = Field(
         False, description="started by the scheduler", json_schema_extra={"slot": "none"}
     )
+    now: bool = Field(
+        False,
+        description="I asked to send it now/today even though the follow-up is not due yet",
+        json_schema_extra={
+            "slot": "pattern",
+            "pattern": r"\b(now|right now|today|right away|asap|immediately|anyway|already)\b",
+        },
+    )
     resume_file: str | None = Field(
         None,
         description="resume to attach instead of the template's default",

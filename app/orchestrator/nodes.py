@@ -93,11 +93,12 @@ class Nodes:
         for c in catalog:
             ex = "; ".join(c["examples"][:2])
             lines.append(f"- {c['intent']}: {c['description']}" + (f" (e.g. {ex})" if ex else ""))
+        context = recent_context(state.get("recent") or {})
         msgs = [
             SystemMessage(
                 content=load_prompt(__file__, "intent.md").format(catalog="\n".join(lines))
             ),
-            HumanMessage(content=request),
+            HumanMessage(content=f"{context}\n\nMy message: {request}" if context else request),
         ]
         try:
             decision = await structured(
@@ -175,12 +176,27 @@ class Nodes:
                     text_fields[name] = f
             if text_fields:
                 current.update(await self._extract(text_fields, texts, config))
+            self._carry_over(spec, current, state.get("recent") or {})
             gaps = self._validate(spec, current, from_upstream)
             if gaps:
                 missing[item["intent"]] = gaps
         return {"slots": slots, "missing": missing}
 
+    def _carry_over(self, spec: AgentSpec, current: dict, recent: dict) -> None:
+        """'follow up now' names nobody: use the person the last outreach in this chat was
+        about. Only when this turn gives no person of its own."""
+        fields = spec.input_model.model_fields
+        last = recent.get("outreach") or {}
+        if "contact_id" not in fields or not last.get("contact_id"):
+            return
+        if any(current.get(k) for k in ("contact_id", "contact", "email", "profile")):
+            return
+        current["contact_id"] = last["contact_id"]
+
     def _fill(self, kind: str, extra: dict, state: OrchestratorState, texts: list[str]) -> Any:
+        if kind == "pattern":  # a yes/no read from my words by regex, e.g. "now"
+            rx = re.compile(extra.get("pattern", r"(?!)"), re.I)
+            return True if any(rx.search(t) for t in texts if t) else None
         if kind == "last_message":
             return state.get("request") or None
         if kind == "history":
@@ -381,7 +397,25 @@ class Nodes:
         final = "\n\n".join(parts) or "Nothing to do."
         if not streamed_only:  # the general chat agent already streamed its answer
             _stream_text(final)
-        return {"final": final, "messages": [AIMessage(content=final)]}
+        recent = dict(state.get("recent") or {})
+        for step in plan:
+            r = results.get(step["id"], {})
+            data = r.get("data") or {}
+            if r.get("ok") and step["agent"] == "outreach" and data.get("contact_id"):
+                recent["outreach"] = {
+                    k: data.get(k) for k in ("contact_id", "name", "company", "email", "status")
+                }
+        return {"final": final, "messages": [AIMessage(content=final)], "recent": recent}
+
+
+def recent_context(recent: dict) -> str:
+    """One line about the person the last outreach in this chat was about, for routing."""
+    last = recent.get("outreach") or {}
+    if not last.get("name"):
+        return ""
+    who = last["name"] + (f" ({last['company']})" if last.get("company") else "")
+    status = f", status {last['status']}" if last.get("status") else ""
+    return f"Earlier in this chat: we emailed {who}{status}."
 
 
 def _stream_text(text: str, size: int = 24) -> None:

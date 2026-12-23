@@ -172,3 +172,27 @@ async def test_keyword_hint_routes_even_if_model_says_chat(
     gw = gateway_factory()
     out, _ = await turn(orchestrator(gw), gw, "t6", f"which resume for this JD? {JD}")
     assert out.status == "ok" and "Best match" in out.final
+
+
+def test_follow_up_now_uses_the_last_person_in_this_chat():
+    """Regression: 'Can we follow up now?' lost who 'we' were emailing and ran the inbox check."""
+    from app.agents.outreach.schemas import OutreachInput
+    from app.orchestrator.nodes import Nodes, recent_context
+    from tests.conftest import make_settings
+
+    registry = AgentRegistry.discover(known_tools=set(tool_registry.REGISTRY))
+    nodes = Nodes(make_settings(), None, registry)
+    spec = registry.get("outreach")
+    recent = {"outreach": {"contact_id": 972, "name": "Vishwajeet Hogale", "company": "Test Co"}}
+    assert recent_context(recent).startswith("Earlier in this chat: we emailed Vishwajeet Hogale")
+
+    current: dict = {}
+    nodes._carry_over(spec, current, recent)
+    assert current == {"contact_id": 972}
+    named = {"contact": "Ada Lovelace"}
+    nodes._carry_over(spec, named, recent)  # a new person this turn wins
+    assert "contact_id" not in named
+
+    extra = OutreachInput.model_fields["now"].json_schema_extra
+    assert nodes._fill("pattern", extra, {}, ["Can we follow up now ?"]) is True
+    assert nodes._fill("pattern", extra, {}, ["follow up with Ada"]) is None

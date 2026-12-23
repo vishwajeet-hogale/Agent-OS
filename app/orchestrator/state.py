@@ -30,3 +30,4 @@ class OrchestratorState(TypedDict, total=False):
     run_id: str
     ask_rounds: int
     final: str
+    recent: dict[str, Any]  # what earlier turns acted on, e.g. the last outreach contact

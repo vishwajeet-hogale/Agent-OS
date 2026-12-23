@@ -70,12 +70,13 @@ class State(TypedDict, total=False):
 
 
 def decide_step(
-    outreach: dict | None, now: datetime, *, manual: bool = False
+    outreach: dict | None, now: datetime, *, manual: bool = False, asked_now: bool = False
 ) -> tuple[str | None, str]:
     """(step, reason). Pure function of the stored state, so it is easy to test.
 
     `manual` (I asked in chat): a follow-up with no scheduled date is allowed; a scheduled
-    date in the future still wins.
+    date in the future still wins, unless `asked_now` (I said "now"/"today"). Scheduled runs
+    only ever send what is due. A reply or a closed thread always stops it.
     """
     status = (outreach or {}).get("status") or "new"
     step = NEXT_STEP.get(status)
@@ -88,7 +89,7 @@ def decide_step(
                 return step, ""
             return None, "no follow-up is scheduled"
         due_at = datetime.fromisoformat(due) if isinstance(due, str) else due
-        if due_at > now:
+        if due_at > now and not (manual and asked_now):
             return None, f"next follow-up is not due until {due_at.date().isoformat()}"
     return step, ""
 
@@ -426,8 +427,12 @@ def build_graph(ctx: AgentContext, checkpointer=None):
                     config=config,
                 )
                 return {"outreach": updated, "skip_reason": "they already replied"}
-        manual = not OutreachInput.model_validate(state["input"]).scheduled
-        step, reason = decide_step(outreach, datetime.now(UTC), manual=manual)
+        inp = OutreachInput.model_validate(state["input"])
+        step, reason = decide_step(
+            outreach, datetime.now(UTC), manual=not inp.scheduled, asked_now=inp.now
+        )
+        if step is None and not inp.scheduled and "not due until" in reason:
+            reason += ' (say "follow up now" to send it today)'
         if step is None:
             return {"skip_reason": reason}
         return {"step": step}
