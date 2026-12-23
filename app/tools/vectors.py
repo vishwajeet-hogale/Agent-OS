@@ -114,7 +114,8 @@ def resume_files(roots: list[Path]) -> dict[str, Path]:
     "Index resume PDFs (only changed files are re-embedded)",
     "write",
 )
-async def index_resumes(folder: str | None = None) -> dict:
+async def index_resumes(folder: str | None = None, rebuild: bool = False) -> dict:
+    """rebuild=True forgets what was indexed from these folders and embeds every PDF again."""
     d = deps.deps()
     roots = resume_folders(d.settings, folder)
     if not roots:
@@ -134,6 +135,14 @@ async def index_resumes(folder: str | None = None) -> dict:
                     f"ALTER TABLE resume_chunks ALTER COLUMN embedding TYPE vector({d.embedder.dim})"
                 )
             )
+        under = [str(r.resolve()) for r in roots]
+        cleared = 0
+        if rebuild:  # chunks go with their doc (ON DELETE CASCADE)
+            for u in sorted({str(r) for r in roots} | set(under)):
+                res = await conn.execute(
+                    text("DELETE FROM resume_docs WHERE file_path LIKE :p"), {"p": u + "/%"}
+                )
+                cleared += res.rowcount or 0
         rows_ = await conn.execute(
             text("SELECT id, variant, file_hash, file_path FROM resume_docs")
         )
@@ -193,7 +202,6 @@ async def index_resumes(folder: str | None = None) -> dict:
                 ],
             )
         # only drop files from the folders indexed now (one folder may be indexed on its own)
-        under = [str(r.resolve()) for r in roots]
         removed = [
             v
             for v in existing
@@ -225,6 +233,7 @@ async def index_resumes(folder: str | None = None) -> dict:
         "added": added,
         "updated": updated,
         "removed": removed,
+        "cleared": cleared,
         "unchanged": len(unchanged),
         "failed": failed,
         "chunks": rows,

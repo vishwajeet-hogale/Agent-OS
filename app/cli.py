@@ -348,6 +348,9 @@ async def _print_recall(store, query: str, k: int = 5) -> None:
 @resumes_app.command("index")
 def resumes_index(
     folder: str = typer.Option(None, help="Index only this folder (default: all resume folders)"),
+    rebuild: bool = typer.Option(
+        False, "--rebuild", help="Forget the current index for these folders and embed every PDF"
+    ),
 ) -> None:
     """Build or refresh the resume index; only new or changed PDFs are read and embedded."""
     settings, secrets = _settings(), get_secrets()
@@ -357,8 +360,11 @@ def resumes_index(
         from app.tools.vectors import index_resumes
 
         async with open_app(settings, secrets, require_db=True, with_mcp=False):
-            with console.status("indexing resumes (first run embeds every PDF)…"):
-                out = await index_resumes(folder)
+            note = "rebuilding: embedding every PDF" if rebuild else "first run embeds every PDF"
+            with console.status(f"indexing resumes ({note})…"):
+                out = await index_resumes(folder, rebuild=rebuild)
+        if rebuild:
+            console.print(f"Cleared {out['cleared']} old entries")
         console.print(
             f"[green]Indexed[/] {len(out['added'])} new, {len(out['updated'])} changed, "
             f"{len(out['removed'])} removed, {out['unchanged']} unchanged · {out['chunks']} chunks"

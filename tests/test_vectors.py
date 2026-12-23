@@ -84,3 +84,12 @@ def test_chunking_keeps_overlap_and_limits():
     chunks = vectors.chunk_text(text_, size=500, overlap=100)
     assert len(chunks) > 3
     assert all(len(c) <= 700 for c in chunks)
+
+
+async def test_rebuild_embeds_every_pdf_again(resume_dir, pg_engine):
+    await vectors.index_resumes()
+    out = await vectors.index_resumes(rebuild=True)
+    assert out["cleared"] == 3
+    assert sorted(out["added"]) == sorted(RESUMES) and out["unchanged"] == 0
+    hits = await vectors.search_resumes("object detection and segmentation for autonomous driving")
+    assert hits[0]["variant"] == "Perception"
