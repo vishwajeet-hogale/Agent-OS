@@ -363,6 +363,14 @@ def status_filter(status: str | None) -> list[str] | None:
     return None
 
 
+SQUASHED_COMPANY = "regexp_replace(lower(coalesce(c.company, '')), '[^a-z0-9]', '', 'g')"
+
+
+def _squash(key: str) -> str:
+    """Letters and digits only, so spacing and dots don't matter: 'helm.ai' -> 'helmai'."""
+    return re.sub(r"[^a-z0-9]", "", key.lower())
+
+
 def _company_key(company: str) -> str:
     return re.sub(r"\s+", " ", COMPANY_SUFFIX.sub(" ", company.lower())).strip(" .,")
 
@@ -400,8 +408,8 @@ async def search_contacts(
             company = None
     elif sector:
         raise ValueError(f"unknown sector {sector!r}; known: {', '.join(deps_sectors())}")
-    if company and (key := _company_key(company)):
-        where.append("lower(coalesce(c.company, '')) LIKE :company")
+    if company and (key := _squash(_company_key(company))):  # "Helm.ai" finds "Helm AI" too
+        where.append(f"{SQUASHED_COMPANY} LIKE :company")
         params["company"] = f"%{key}%"
     if title:
         for i, word in enumerate(w for w in re.findall(r"[\w+#]+", title.lower()) if w):
@@ -490,8 +498,8 @@ async def contact_companies(
     if sec := (find_sector(sector) or find_sector(query)):
         cond += " AND " + sector_condition(sec[1], params)
         query = None
-    if query and (key := _company_key(query)):
-        cond += " AND lower(c.company) LIKE :q"
+    if query and (key := _squash(_company_key(query))):
+        cond += f" AND {SQUASHED_COMPANY} LIKE :q"
         params["q"] = f"%{key}%"
     async with engine().connect() as conn:
         rows = (

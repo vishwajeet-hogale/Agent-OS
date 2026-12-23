@@ -173,3 +173,15 @@ async def test_sector_av_matches_company_groups(pg_engine, tmp_path):
 
     with pytest.raises(ValueError, match="unknown sector"):
         await search_contacts(sector="fintech")
+
+
+async def test_company_match_ignores_spacing_and_dots(pg_engine):
+    from app.tools.db_tools import upsert_contact
+
+    set_tool_deps(ToolDeps(make_settings(), pg_engine, None))
+    await upsert_contact({"name": "An Li", "email": "an@helm.ai", "company": "Helm.ai"})
+    await upsert_contact({"name": "Bo Ma", "email": "bo@helm.ai", "company": "Helm AI"})
+    await upsert_contact({"name": "Cy Ng", "email": "cy@x.com", "company": "Helmsman"})
+    for q in ("Helm.ai", "helm ai", "HelmAI"):
+        r = await search_contacts(company=q)
+        assert sorted(c["name"] for c in r["contacts"]) == ["An Li", "Bo Ma"], q
