@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 from pathlib import Path
 
@@ -239,6 +240,42 @@ async def index_resumes(folder: str | None = None, rebuild: bool = False) -> dic
         "chunks": rows,
         "ivf_lists": lists,
     }
+
+
+_LABEL_VECTORS: dict[str, list[float]] = {}
+
+
+def _cos(a: list[float], b: list[float]) -> float:
+    na, nb = math.sqrt(sum(x * x for x in a)), math.sqrt(sum(y * y for y in b))
+    return sum(x * y for x, y in zip(a, b, strict=True)) / (na * nb) if na and nb else 0.0
+
+
+@register_tool(
+    "resumes.closest_focus",
+    "Rank my role resumes (outreach.resume.focus: name + focus words) by meaning against a "
+    "role, job title or job description",
+    "read",
+)
+async def closest_focus(text: str) -> list[dict]:
+    d = deps.deps()
+    if d.embedder is None:
+        raise ToolError("no embedder configured")
+    focus = d.settings.outreach.resume.focus
+    if not focus or not text.strip():
+        return []
+    labels = {v: f"{v}: " + ", ".join(words) for v, words in focus.items()}
+    profile = getattr(d.embedder, "profile", None)  # a new embedding model: new label vectors
+    key = f"{getattr(profile, 'model', type(d.embedder).__name__)}:{d.embedder.dim}|"
+    todo = [lab for lab in labels.values() if key + lab not in _LABEL_VECTORS]
+    if todo:
+        vecs = await d.embedder.embed_documents(todo)
+        _LABEL_VECTORS.update({key + lab: v for lab, v in zip(todo, vecs, strict=True)})
+    q = await d.embedder.embed_query(text[:1500])
+    out = [
+        {"variant": v, "score": round(_cos(q, _LABEL_VECTORS[key + lab]), 4)}
+        for v, lab in labels.items()
+    ]
+    return sorted(out, key=lambda x: -x["score"])
 
 
 @register_tool(

@@ -38,6 +38,9 @@ LINKEDIN_RE = re.compile(r"(?:https?://)?(?:www\.)?linkedin\.com/in/[A-Za-z0-9_-
 SEND_TOOL = "coldmail.send_email"
 # outreach status -> the next step, if any
 MAX_REVISIONS = 8
+# a role/title must be this close to one resume label, and this much closer than the next
+# (measured with nomic-embed-text: "Senior Manager in Perception" 0.63 vs 0.47; "CEO" 0.53 vs 0.51)
+LABEL_MIN, LABEL_MARGIN = 0.42, 0.05
 BATCH_LIST = 30  # people shown when I ask to email a company's people
 # recruiters and HR: their title says nothing about which resume fits
 NON_TECH_TITLE = re.compile(
@@ -645,8 +648,11 @@ def build_graph(ctx: AgentContext, checkpointer=None):
         r = state.get("resume") or {}
         resume = resume_pick.Pick(Path(r["path"]), r["variant"], r["reason"]) if r else None
         resume_hint = settings.outreach.resume.template_for.get(resume.variant) if resume else None
+        from_role = bool(r) and r.get("reason", "").startswith("the job")
         category = (
             pick_category(profile.get("template_hint"), cats)
+            # a role I named this time beats the first email's template ("perception" -> CV)
+            or (pick_category(resume_hint, cats) if from_role else None)
             or outreach.get("category")  # a follow-up keeps the first email's template
             or pick_category(resume_hint, cats)
             or profile.get("category")
@@ -734,6 +740,25 @@ def build_graph(ctx: AgentContext, checkpointer=None):
                 return v
         return None
 
+    async def label_pick(text: str, found: dict[str, Path], config: RunnableConfig) -> str | None:
+        """My role resume whose label (name + focus words) is closest in meaning to `text`,
+        only with a clear winner: a CEO's or a recruiter's title is close to none of them."""
+        if "resumes.closest_focus" not in tools.allowed:
+            return None
+        try:
+            ranked = await tools.call("resumes.closest_focus", {"text": text}, config=config)
+        except Exception as e:
+            log.info("resume label match skipped: %s", e.__class__.__name__)
+            return None
+        ranked = [r for r in ranked if r["variant"] in found]
+        if not ranked:
+            return None
+        top = ranked[0]["score"]
+        runner_up = ranked[1]["score"] if len(ranked) > 1 else 0.0
+        if top >= LABEL_MIN and top - runner_up >= LABEL_MARGIN:
+            return ranked[0]["variant"]
+        return None
+
     async def choose_resume(
         contact: dict, profile: dict, inp: OutreachInput, config: RunnableConfig, job: str = ""
     ) -> resume_pick.Pick | None:
@@ -767,29 +792,21 @@ def build_graph(ctx: AgentContext, checkpointer=None):
                 return pick(v, f"made for {company}, closest to the job")
             if m:
                 return pick(*m)
-        # 2. the job itself: role words, then the closest resume by keywords + meaning
-        if job:
-            if m := resume_pick.by_focus(short_job, found, rc):
-                return pick(m[0], f"the job mentions {m[1]}")
-            query = f"{job}\n{title} at {company}. {facts}"
-            if v := await search_pick(query, resume_pick.eligible(found, rc), found, config):
-                return pick(v, "closest to the job (keywords + meaning)")
-        # 3. what they do
-        if m := resume_pick.by_focus(title, found, rc):
-            return pick(m[0], f"their title mentions {m[1]}")
-        if facts and (m := resume_pick.by_focus(facts, found, rc)):
-            return pick(m[0], f"what they do mentions {m[1]}")
-        # their title and what they do, by keywords + meaning (a recruiter's title says nothing)
-        about_them = " ".join(
-            x for x in (title if not NON_TECH_TITLE.search(title) else "", facts) if x
-        )
-        if about_them and (
-            v := await search_pick(
-                f"{about_them} at {company}", resume_pick.eligible(found, rc), found, config
-            )
+        # 2. the job, then their title, then what they do: my role resumes' focus words
+        #    (typos allowed), else the closest role by meaning. My resumes share most of their
+        #    text, so comparing whole resumes can't tell them apart; their labels can.
+        tech_title = "" if NON_TECH_TITLE.search(title) else title
+        for text, what in (
+            (short_job, "the job"),
+            (tech_title, "their title"),
+            (facts, "what they do"),
         ):
-            why = "closest to their title" if title and not facts else "closest to what they do"
-            return pick(v, f"{why} (keywords + meaning)")
+            if not text:
+                continue
+            if m := resume_pick.by_focus(text, found, rc):
+                return pick(m[0], f"{what} mentions {m[1]}")
+            if v := await label_pick(text, found, config):
+                return pick(v, f"{what} is closest to {v} (meaning)")
         sector = resume_pick.sector_of(company, settings.sectors)
         if sector and (v := rc.sector_focus.get(sector)) in found:
             return pick(v, f"{company} is in {sector.replace('_', ' ')}")

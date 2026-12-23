@@ -19,6 +19,7 @@ tools:
   - chats.search
   - resumes.index
   - resumes.search
+  - resumes.closest_focus
 depends_on:
   resume_matcher: { resume_file: top_file }
 trigger: both

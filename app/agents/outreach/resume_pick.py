@@ -7,16 +7,18 @@ Decided in code, in this order, so the choice is predictable and explained on th
 1. a resume I named in chat ("use my Perception resume"), or one the resume matcher chose
 2. a resume made for their company; with several, the one whose role part fits their title
    (Apple_VisionVLM for a perception engineer at Apple), else the plain company one
-3. their title (or profile) matches a variant's focus words (config: outreach.resume.focus)
+3. the job I named, then their title, then what they do: a variant's focus words
+   (config: outreach.resume.focus; typos allowed), else the variant whose label is clearly
+   closest in meaning (resumes.closest_focus)
 4. their company's sector (config: outreach.resume.sector_focus)
-5. the closest by meaning among the focus variants (resumes.search), when there is text to go on
-6. the default variant
+5. the default variant
 """
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from pathlib import Path
 
 from app.config import ResumePickSettings
@@ -210,14 +212,30 @@ def for_company(
     return v, f"made for {company}" + (f" ({rest})" if rest else "")
 
 
+FUZZY_MIN_LEN, FUZZY_RATIO = 7, 0.88  # "percpetion" ~ perception; "senior" is not "sensor"
+
+
+def _fuzzy_has(tokens: list[str], word: str) -> bool:
+    """A long single word, misspelled: 'percpetion', 'infrastucture', 'evalution'."""
+    if len(word) < FUZZY_MIN_LEN or " " in word:
+        return False
+    return any(
+        abs(len(t) - len(word)) <= 2 and SequenceMatcher(None, t, word).ratio() >= FUZZY_RATIO
+        for t in tokens
+    )
+
+
 def by_focus(text: str, found: dict[str, Path], cfg: ResumePickSettings) -> tuple[str, str] | None:
-    """The focus variant whose words appear most in `text` -> (variant, the words matched)."""
+    """The focus variant whose words appear most in `text` -> (variant, the words matched).
+    The variant's own name counts as a word, and long words may be misspelled."""
     t = text.lower()
+    tokens = re.findall(r"[a-z]+", t)
     best: tuple[int, str, list[str]] | None = None
     for v, words in cfg.focus.items():
         if v not in found:
             continue
-        hit = [w for w in words if _has(t, w)]
+        candidates = list(dict.fromkeys([*words, v.lower()]))
+        hit = [w for w in candidates if _has(t, w) or _fuzzy_has(tokens, w)]
         if hit and (best is None or len(hit) > best[0]):
             best = (len(hit), v, hit)
     return (best[1], ", ".join(best[2][:3])) if best else None

@@ -93,3 +93,13 @@ async def test_rebuild_embeds_every_pdf_again(resume_dir, pg_engine):
     assert sorted(out["added"]) == sorted(RESUMES) and out["unchanged"] == 0
     hits = await vectors.search_resumes("object detection and segmentation for autonomous driving")
     assert hits[0]["variant"] == "Perception"
+
+
+async def test_closest_focus_ranks_my_role_resumes(resume_dir, pg_engine):
+    from app.tools.deps import deps
+
+    deps().settings.outreach.resume.focus = {"Perception": ["camera", "lidar"], "Infra": ["mlops"]}
+    ranked = await vectors.closest_focus("camera and lidar perception")
+    assert {r["variant"] for r in ranked} == {"Perception", "Infra"}
+    assert ranked[0]["score"] >= ranked[1]["score"]
+    assert await vectors.closest_focus("   ") == []

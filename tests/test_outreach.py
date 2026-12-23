@@ -960,3 +960,83 @@ async def test_email_people_at_a_company_with_no_contacts(
     # the company filed under the person (small models do this): still the company
     out, _ = await run(graph, gw, pg_engine, "b3", {"batch": True, "contact": "Elsewhere"})
     assert "no contacts at Elsewhere" in summarize(out.result)
+
+
+def test_focus_words_allow_typos_but_not_false_friends(tmp_path):
+    from app.agents.outreach import resume_pick as rp
+    from app.config import ResumePickSettings
+
+    cfg = ResumePickSettings(**resume_folder(tmp_path))
+    found = rp.variants(tmp_path)
+    assert rp.by_focus("Percpetion focussed", found, cfg)[0] == "Perception"
+    assert rp.by_focus("an infra role", found, cfg)[0] == "Infra"  # the variant's own name
+    cfg.focus["Perception"].append("sensor")
+    assert rp.by_focus("Senior Manager", found, cfg) is None  # senior is not sensor
+
+
+async def test_title_matched_by_meaning_only_with_a_clear_winner(
+    fake_llm, gateway_factory, pg_engine, coldmail, tmp_path, monkeypatch
+):
+    from app.tools.db_tools import upsert_contact
+
+    fake_llm.handler = handler
+    gw = gateway_factory()
+    graph = outreach_graph(gw, pg_engine, dry_run=False, resume=resume_folder(tmp_path))
+
+    async def closest_focus(text):
+        if "autonomy" in text:
+            return [{"variant": "Perception", "score": 0.62}, {"variant": "Infra", "score": 0.48}]
+        return [{"variant": "Infra", "score": 0.50}, {"variant": "Perception", "score": 0.49}]
+
+    monkeypatch.setitem(
+        tool_registry.REGISTRY,
+        "resumes.closest_focus",
+        ToolSpec(
+            name="resumes.closest_focus", description="", side_effect="read", func=closest_focus
+        ),
+    )
+    a = await upsert_contact(
+        {"name": "Al Ng", "email": "al@x.io", "company": "X", "title": "Staff Engineer, autonomy"}
+    )
+    _, events = await run(graph, gw, pg_engine, "m1", {"contact_id": a["contact"]["id"]})
+    (q,) = [e for e in events if isinstance(e, ApprovalNeeded)]
+    assert "Which job" in q.payload["question"]  # skip it: go by their title
+    _, events = await run(graph, gw, pg_engine, "m1", resume="")
+    ev = await first_approval(events)
+    assert ev.payload["tool_args"]["attachment_path"].endswith("VishwajeetHogalePerception.pdf")
+    assert "their title is closest to Perception (meaning)" in ev.payload["display"]["resume"]
+
+    b = await upsert_contact({"name": "Bo Li", "email": "bo@x.io", "company": "X", "title": "CEO"})
+    _, events = await run(graph, gw, pg_engine, "m2", {"contact_id": b["contact"]["id"]})
+    _, events = await run(graph, gw, pg_engine, "m2", resume="")
+    ev = await first_approval(events)  # no clear winner: the default
+    assert ev.payload["tool_args"]["attachment_path"].endswith("VishwajeetHogaleGeneral.pdf")
+
+
+async def test_a_role_i_name_sets_the_template_even_for_a_follow_up(
+    fake_llm, gateway_factory, pg_engine, coldmail, tmp_path
+):
+    from app.tools.db_tools import update_outreach, upsert_contact
+
+    fake_llm.handler = handler
+    gw = gateway_factory()
+    graph = outreach_graph(gw, pg_engine, dry_run=True, resume=resume_folder(tmp_path))
+    c = await upsert_contact({"name": "Cy Wu", "email": "cy@x.io", "company": "X", "title": "VP"})
+    cid = c["contact"]["id"]
+    await update_outreach(
+        cid,
+        {
+            "status": "sent",
+            "category": "ML, Evaluation & Agentic",  # the first email's template
+            "last_sent_at": (datetime.now(UTC) - timedelta(days=3)).isoformat(),
+            "next_follow_up_at": (datetime.now(UTC) - timedelta(days=1)).isoformat(),
+        },
+    )
+    _, events = await run(graph, gw, pg_engine, "t1", {"contact_id": cid})
+    ev = await first_approval(events)  # no role named: keeps the first email's template
+    assert ev.payload["display"]["category"] == "ML, Evaluation & Agentic"
+
+    _, events = await run(graph, gw, pg_engine, "t2", {"contact_id": cid, "job": "Percpetion"})
+    ev = await first_approval(events)
+    assert ev.payload["tool_args"]["attachment_path"].endswith("VishwajeetHogalePerception.pdf")
+    assert ev.payload["display"]["category"] == "Computer Vision & Deep Learning"
