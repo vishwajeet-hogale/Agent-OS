@@ -481,7 +481,7 @@ async def test_email_of_a_saved_contact_switches_to_it(
 def test_my_instruction_is_not_a_fact():
     from app.agents.outreach.graph import is_command
 
-    assert is_command("Let's mail sgokhale gatech") and is_command("email him about roles")
+    assert is_command("Let's mail jdoe acme") and is_command("email him about roles")
     assert not is_command("leads the perception team; we met at CVPR")
 
 

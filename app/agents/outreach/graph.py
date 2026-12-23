@@ -1147,7 +1147,7 @@ COMMAND_RE = re.compile(
 
 
 def is_command(text: str) -> bool:
-    """'Let's mail sgokhale gatech' is my instruction, not a fact about the person."""
+    """'Let's mail jdoe acme' is my instruction, not a fact about the person."""
     return bool(COMMAND_RE.match(text.strip()))
 
 
