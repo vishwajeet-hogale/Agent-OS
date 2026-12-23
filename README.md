@@ -12,8 +12,16 @@ Postgres 16 + pgvector, MCP servers for Gmail and the cold mail app, and Langfus
 ![agent-os architecture](docs/architecture.png)
 
 The diagram source is [docs/architecture.html](docs/architecture.html) (re-render command at the
-top of the file). Design decisions are in [PLAN.md](PLAN.md); the checklist before real emails
-go out is [GO_LIVE.md](GO_LIVE.md).
+top of the file).
+
+![agent-os LangGraph: orchestrator, agent subgraphs and the outreach steps](docs/langgraph.png)
+
+The LangGraph view: the orchestrator graph, every agent's subgraph, and the outreach subgraph
+step by step, including where it pauses for your answer or approval. Source:
+[docs/langgraph.py](docs/langgraph.py) (re-render command at the top of the file).
+
+Design decisions are in [PLAN.md](PLAN.md); the checklist before real emails go out is
+[GO_LIVE.md](GO_LIVE.md).
 
 ---
 
