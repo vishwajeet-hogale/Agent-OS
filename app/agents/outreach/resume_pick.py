@@ -152,6 +152,23 @@ def _same_company(key: str, head: str) -> str | None:
     return None
 
 
+def company_variants(
+    company: str | None, found: dict[str, Path], cfg: ResumePickSettings
+) -> list[str]:
+    """Every resume made for this company (Apple, Apple_VisionVLM, AppleVCV, ...)."""
+    if not company:
+        return []
+    key = squash(" ".join(company_words(company)))
+    role_named = {*cfg.focus, cfg.default}
+    return [
+        v
+        for v in found
+        if v not in role_named
+        and squash(v) not in GENERIC
+        and _same_company(key, company_part(v)[0]) is not None
+    ]
+
+
 def for_company(
     company: str | None, found: dict[str, Path], cfg: ResumePickSettings, person: str = ""
 ) -> tuple[str, str] | None:

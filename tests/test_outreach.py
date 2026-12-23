@@ -296,7 +296,7 @@ async def test_chat_turn_pauses_for_approval_and_resumes(
 
     fake_llm.handler = chat_handler
     gw = gateway_factory()
-    settings = make_settings(outreach={"dry_run": False})
+    settings = make_settings(outreach={"dry_run": False, "resume": {"enabled": False}})
     gw.settings = settings
     tool_registry.load_local_tools()
     set_tool_deps(ToolDeps(settings, pg_engine, None))
@@ -694,20 +694,35 @@ async def test_picks_resume_for_the_person_and_renames_it(
         "title": "Perception Engineer",
     }
     _, events = await run(graph, gw, pg_engine, "r1", inp)
-    ev = await first_approval(events)
+    (q,) = [e for e in events if isinstance(e, ApprovalNeeded)]  # it asks which job first
+    assert q.kind == "question" and "Which job is this email for at Rivian" in q.payload["question"]
+    _, events2 = await run(graph, gw, pg_engine, "r1", resume="ML Platform role; works on serving")
+    events = events + events2
+    ev = await first_approval(events2)
     args = ev.payload["tool_args"]
-    assert args["attachment_path"].endswith("VishwajeetHogalePerception.pdf")
+    assert args["attachment_path"].endswith("VishwajeetHogaleInfra.pdf")  # the job beats the title
     assert args["attachment_name"] == "VishwajeetHogaleRivian.pdf"
-    assert "title mentions perception" in ev.payload["display"]["resume"]
+    assert "the job mentions platform" in ev.payload["display"]["resume"]
     from app.streaming.events import Progress, StageStart
 
     assert any(isinstance(e, StageStart) and e.node == "pick_resume" for e in events)
     notes = [e.message for e in events if isinstance(e, Progress)]
-    assert any(n.startswith("resume: VishwajeetHogalePerception.pdf (their title") for n in notes)
-    assert ev.payload["display"]["category"] == "Computer Vision & Deep Learning"
+    assert any(n.startswith("resume: VishwajeetHogaleInfra.pdf (the job mentions") for n in notes)
     dec = await Approvals(pg_engine).decide(ev.payload["approval_id"], "approved")
     out, _ = await run(graph, gw, pg_engine, "r1", resume=dec)
     assert out.status == "ok" and coldmail[-1]["attachment_name"] == "VishwajeetHogaleRivian.pdf"
+    from sqlalchemy import text
+
+    async with pg_engine.connect() as c:  # stored, so follow-ups reuse it
+        stored = (await c.execute(text("SELECT resume_file FROM outreach"))).scalar_one()
+    assert stored.endswith("VishwajeetHogaleInfra.pdf")
+
+    # the job given up front: no question; the job says perception
+    inp_cv = {**inp, "contact": "Lu Chen", "email": "lu@rivian.com", "job": "Perception Engineer"}
+    _, events = await run(graph, gw, pg_engine, "r0", inp_cv)
+    ev = await first_approval(events)
+    assert ev.payload["tool_args"]["attachment_path"].endswith("VishwajeetHogalePerception.pdf")
+    assert ev.payload["display"]["category"] == "Computer Vision & Deep Learning"
 
     # someone at a company I have a tailored resume for gets that one
     inp2 = {
@@ -715,6 +730,7 @@ async def test_picks_resume_for_the_person_and_renames_it(
         "email": "ann@apple.com",
         "company": "Apple",
         "title": "Recruiter",
+        "job": "ML Engineer",
     }
     _, events = await run(graph, gw, pg_engine, "r2", inp2)
     ev = await first_approval(events)
@@ -835,3 +851,32 @@ async def test_fresh_reach_out_is_sent_and_tracked(fake_llm, gateway_factory, pg
     # straight after: under 7 days, so no second reach-out
     out, _ = await run(graph, gw, pg_engine, "ra2", {"contact_id": cid, "want_reach_out": True})
     assert out.result["action"] == "skipped" and "reach out again on" in out.result["reason"]
+
+
+async def test_follow_up_reuses_the_first_emails_resume(
+    fake_llm, gateway_factory, pg_engine, coldmail, tmp_path
+):
+    from app.tools.db_tools import update_outreach, upsert_contact
+
+    fake_llm.handler = handler
+    gw = gateway_factory()
+    cfg = resume_folder(tmp_path)
+    graph = outreach_graph(gw, pg_engine, dry_run=True, resume=cfg)
+    c = await upsert_contact(
+        {"name": "Ann Kim", "email": "ann@beta.io", "company": "Beta", "title": "Perception Lead"}
+    )
+    first = str(tmp_path / "VishwajeetHogaleInfra.pdf")
+    await update_outreach(
+        c["contact"]["id"],
+        {
+            "status": "sent",
+            "resume_file": first,
+            "last_sent_at": (datetime.now(UTC) - timedelta(days=6)).isoformat(),
+            "next_follow_up_at": (datetime.now(UTC) - timedelta(days=1)).isoformat(),
+        },
+    )
+    _, events = await run(graph, gw, pg_engine, "fu1", {"contact_id": c["contact"]["id"]})
+    ev = await first_approval(events)  # no job question for a follow-up
+    assert ev.payload["display"]["step"] == "follow-up 1"
+    assert ev.payload["tool_args"]["attachment_path"] == first  # not Perception from the title
+    assert "same as the first email" in ev.payload["display"]["resume"]

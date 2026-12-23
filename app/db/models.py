@@ -91,6 +91,7 @@ class Outreach(Base):
     next_follow_up_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     template: Mapped[str | None] = mapped_column(String(100))
     category: Mapped[str | None] = mapped_column(String(100))
+    resume_file: Mapped[str | None] = mapped_column(String(600))  # what the first email attached
     notes: Mapped[str | None] = mapped_column(Text)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, server_default=func.now()

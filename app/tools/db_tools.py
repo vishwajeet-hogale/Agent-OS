@@ -20,6 +20,7 @@ OUTREACH_FIELDS = (
     "next_follow_up_at",
     "template",
     "category",
+    "resume_file",
 )
 STATUSES = ("new", "sent", "follow_up_1", "follow_up_2", "replied", "closed", "skipped")
 SEND_KEY_PREFIX = "send:"  # idempotency keys of real sends: send:<contact_id>:<step>

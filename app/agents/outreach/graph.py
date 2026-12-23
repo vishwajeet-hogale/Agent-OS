@@ -565,9 +565,48 @@ def build_graph(ctx: AgentContext, checkpointer=None):
         return "finish" if state.get("skip_reason") else "pick_resume"
 
     async def pick_resume(state: State, config: RunnableConfig) -> dict:
-        """Pick the resume for this person from my resume folders (shown as its own step)."""
+        """Pick the resume for this person (its own step). A first email asks which job it is
+        for and what they do, unless I said; follow-ups reuse the first email's resume."""
         inp = OutreachInput.model_validate(state["input"])
-        got = await choose_resume(state["contact"], state.get("profile") or {}, inp, config)
+        contact, step = state["contact"], state.get("step")
+        stored = (state.get("outreach") or {}).get("resume_file")
+        if step != "reach_out" and stored and Path(stored).is_file() and not inp.resume:
+            emit_custom(
+                {
+                    "type": "progress",
+                    "message": f"resume: {Path(stored).name} (same as the first email)",
+                }
+            )
+            return {
+                "resume": {
+                    "path": stored,
+                    "variant": Path(stored).stem,
+                    "reason": "same as the first email",
+                }
+            }
+        job = await job_text(inp, config)
+        if (
+            job is None
+            and step == "reach_out"
+            and not inp.scheduled
+            and not (inp.resume or inp.resume_file)
+            and settings.outreach.resume.enabled
+        ):
+            first = contact.get("first_name") or split_name(contact["name"])[0] or "they"
+            at = f" at {contact['company']}" if contact.get("company") else ""
+            answer = str(
+                interrupt(
+                    {
+                        "kind": "question",
+                        "question": f"Which job is this email for{at}, and what does {first} do? "
+                        "I'll pick the resume from it. e.g. \"Perception ML Engineer role; "
+                        'she leads the tracking team", or paste the job description or a path '
+                        "to it. (Enter to skip)",
+                    }
+                )
+            ).strip()
+            job = await job_text(inp.model_copy(update={"job": answer}), config) if answer else ""
+        got = await choose_resume(contact, state.get("profile") or {}, inp, config, job=job or "")
         if got is None:
             emit_custom({"type": "progress", "message": "resume: the template's default"})
             return {"resume": {}}
@@ -651,10 +690,42 @@ def build_graph(ctx: AgentContext, checkpointer=None):
             }
         }
 
+    async def job_text(inp: OutreachInput, config: RunnableConfig) -> str | None:
+        """The job I'm writing about, as text (a JD file is read). None if I said nothing."""
+        job = (inp.job or "").strip()
+        if not job:
+            return None
+        if looks_like_path(job):
+            path = str(Path(job).expanduser())
+            try:
+                name = "pdf.extract" if path.lower().endswith(".pdf") else "fs.read_text"
+                return str(await tools.call(name, {"path": path}, config=config))[:6000]
+            except Exception as e:
+                log.info("job file not read: %s", e.__class__.__name__)
+        return job[:6000]
+
+    async def search_pick(
+        query: str, allowed: list[str], found: dict[str, Path], config: RunnableConfig
+    ) -> str | None:
+        """The best of `allowed` for `query` by the resume index (keywords + meaning)."""
+        if not query.strip() or not allowed or "resumes.search" not in tools.allowed:
+            return None
+        try:
+            await tools.call("resumes.index", {}, config=config)
+            hits = await tools.call("resumes.search", {"query": query}, config=config)
+        except Exception as e:
+            log.info("resume search skipped: %s", e.__class__.__name__)
+            return None
+        ok = {str(found[v].resolve()): v for v in allowed}
+        for h in hits:
+            if v := ok.get(str(Path(h["file_path"]).expanduser().resolve())):
+                return v
+        return None
+
     async def choose_resume(
-        contact: dict, profile: dict, inp: OutreachInput, config: RunnableConfig
+        contact: dict, profile: dict, inp: OutreachInput, config: RunnableConfig, job: str = ""
     ) -> resume_pick.Pick | None:
-        """The resume from my Resumes folder that fits this person (see resume_pick.py)."""
+        """The resume from my resume folders that fits this person and job (resume_pick.py)."""
         rc = settings.outreach.resume
         if inp.resume_file:  # the resume matcher already chose, for a job description
             path = Path(inp.resume_file).expanduser()
@@ -672,28 +743,39 @@ def build_graph(ctx: AgentContext, checkpointer=None):
         if inp.resume and (v := resume_pick.by_name(inp.resume, found)) is not None:
             return pick(v, "you asked for it")
         company, title = contact.get("company"), contact.get("title") or ""
-        facts = " ".join(str(f) for f in profile.get("facts", []))
-        if m := resume_pick.for_company(company, found, rc, person=f"{title}. {facts}"):
-            return pick(*m)
+        facts = " ".join(str(f) for f in [*profile.get("facts", []), inp.about or ""] if f)
+        short_job = job[:300]
+        # 1. a resume made for their company; with several, the one that fits the job
+        mine = resume_pick.company_variants(company, found, rc)
+        if mine:
+            m = resume_pick.for_company(company, found, rc, person=f"{short_job}. {title}. {facts}")
+            if m and "role fits" in m[1]:
+                return pick(*m)
+            if len(mine) > 1 and job and (v := await search_pick(job, mine, found, config)):
+                return pick(v, f"made for {company}, closest to the job")
+            if m:
+                return pick(*m)
+        # 2. the job itself: role words, then the closest resume by keywords + meaning
+        if job:
+            if m := resume_pick.by_focus(short_job, found, rc):
+                return pick(m[0], f"the job mentions {m[1]}")
+            query = f"{job}\n{title} at {company}. {facts}"
+            if v := await search_pick(query, resume_pick.eligible(found, rc), found, config):
+                return pick(v, "closest to the job (keywords + meaning)")
+        # 3. what they do
         if m := resume_pick.by_focus(title, found, rc):
             return pick(m[0], f"their title mentions {m[1]}")
         if facts and (m := resume_pick.by_focus(facts, found, rc)):
-            return pick(m[0], f"their profile mentions {m[1]}")
+            return pick(m[0], f"what they do mentions {m[1]}")
         sector = resume_pick.sector_of(company, settings.sectors)
         if sector and (v := rc.sector_focus.get(sector)) in found:
             return pick(v, f"{company} is in {sector.replace('_', ' ')}")
-        if facts and "resumes.search" in tools.allowed:
-            try:
-                await tools.call("resumes.index", {}, config=config)
-                hits = await tools.call(
-                    "resumes.search", {"query": f"{title} at {company}. {facts}"}, config=config
-                )
-                ok = {str(found[v].resolve()): v for v in resume_pick.eligible(found, rc)}
-                for h in hits:
-                    if v := ok.get(str(Path(h["file_path"]).expanduser().resolve())):
-                        return pick(v, "closest to their profile")
-            except Exception as e:  # the default below is fine
-                log.info("resume search skipped: %s", e.__class__.__name__)
+        if facts and (
+            v := await search_pick(
+                f"{title} at {company}. {facts}", resume_pick.eligible(found, rc), found, config
+            )
+        ):
+            return pick(v, "closest to what they do")
         if rc.default in found:
             return pick(rc.default, "default (nothing more specific matched)")
         return None
@@ -928,6 +1010,11 @@ def build_graph(ctx: AgentContext, checkpointer=None):
             "next_follow_up_at": nxt.isoformat() if nxt else None,
             "category": state["draft"]["category"],
             "template": "reach_out" if step == "reach_out" else "follow_up",
+            **(
+                {"resume_file": state["draft"].get("attachment_path")}
+                if step == "reach_out" and state["draft"].get("attachment_path")
+                else {}
+            ),
             "gmail_thread_id": res.get("thread_id")
             if step == "reach_out"
             else outreach.get("gmail_thread_id") or res.get("thread_id"),

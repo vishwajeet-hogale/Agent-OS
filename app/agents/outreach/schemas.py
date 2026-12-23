@@ -23,6 +23,11 @@ class OutreachInput(BaseModel):
         None,
         description="which email template to use if mentioned, e.g. ML or computer vision",
     )
+    job: str | None = Field(
+        None,
+        description="the job or role I'm reaching out about, if mentioned: a title "
+        "(e.g. Perception ML Engineer), a pasted job description, or a path to one",
+    )
     resume: str | None = Field(
         None,
         description="which of my resumes to attach if mentioned, e.g. Perception, Infra or Apple",
