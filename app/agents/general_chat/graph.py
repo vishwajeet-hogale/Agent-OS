@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 from typing import TypedDict
 
@@ -12,6 +13,7 @@ from langgraph.graph import END, START, StateGraph
 
 from app.agents.context import AgentContext
 from app.agents.general_chat.schemas import GeneralChatInput, GeneralChatResult
+from app.llm.gateway import emit_custom
 from app.memory.chat_store import format_hits, hit_from_dict
 from app.prompts import load_prompt
 from app.skills.loader import catalog, discover, skills_block
@@ -21,6 +23,20 @@ log = logging.getLogger(__name__)
 
 NAME = "general_chat"
 NODE = "chat"  # thinking.per_node key
+
+# This agent has no send, database or file tools: an answer that says it did such a thing is
+# made up (small models copy "Sent the email to ..." from earlier turns). Correct it in code.
+ACTION_CLAIM = re.compile(
+    r"\b(?:sent (?:the|an|your|a) (?:first )?(?:e-?mail|follow-?up|message)"
+    r"|(?:e-?mail|message|follow-?up) (?:has been|was|is) sent"
+    r"|status:\s*(?:sent|follow_up_\d|replied)"
+    r"|I(?:'ve| have)? (?:just )?(?:sent|emailed|e-mailed|deleted|updated|saved|scheduled)\b)",
+    re.I,
+)
+CLAIM_NOTE = (
+    "\n\n⚠ Correction: nothing was sent or changed. I'm the general chat agent and can't send "
+    'email or change data. Say "email <name>" to draft one; every send waits for your approval.'
+)
 
 
 class State(TypedDict, total=False):
@@ -46,7 +62,12 @@ def build_graph(ctx: AgentContext, checkpointer=None):
             HumanMessage(content=inp.message),
         ]
         res = await ctx.gateway.ainvoke(msgs, node=NODE, config=config, thinking=ctx.thinking(NODE))
-        return {"result": GeneralChatResult(answer=res.content).model_dump()}
+        answer = res.content
+        if ACTION_CLAIM.search(answer):
+            log.warning("general chat claimed an action it cannot take; added a correction")
+            emit_custom({"type": "token", "text": CLAIM_NOTE})  # the answer already streamed
+            answer += CLAIM_NOTE
+        return {"result": GeneralChatResult(answer=answer).model_dump()}
 
     g = StateGraph(State)
     g.add_node(NODE, chat)

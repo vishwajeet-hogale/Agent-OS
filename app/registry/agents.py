@@ -7,6 +7,7 @@ Adding an agent = adding a folder with `manifest.yaml`, `schemas.py` (input/outp
 from __future__ import annotations
 
 import importlib
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,7 +15,7 @@ from types import ModuleType
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 AGENTS_DIR = Path(__file__).resolve().parent.parent / "agents"
 
@@ -32,7 +33,15 @@ class Manifest(BaseModel):
     trigger: Literal["chat", "schedule", "both"] = "chat"
     examples: list[str] = Field(default_factory=list)  # sample prompts for intent routing
     keywords: list[str] = Field(default_factory=list)  # strong routing hints
+    patterns: list[str] = Field(default_factory=list)  # regex routing hints (case ignored)
     streams_answer: bool = False  # its LLM tokens are the user-facing answer
+
+    @field_validator("patterns")
+    @classmethod
+    def _compiles(cls, v: list[str]) -> list[str]:
+        for p in v:
+            re.compile(p)  # a bad pattern fails discovery, not a chat turn
+        return v
 
 
 @dataclass

@@ -24,6 +24,10 @@ depends_on:
   resume_matcher: { resume_file: top_file }
 trigger: both
 keywords: [cold email, reach out, outreach, follow up with, linkedin, email this person, send an email to, write to, email people at, email people from, mail people at, email my contacts at]
+# "email <name>" said as a request ("I want to email sam rivera", "write to Jane"), not
+# "check my email", "email address" or "how to email recruiters"
+patterns:
+  - '(?:^|\b(?:(?:want|wanna|need|like|going|have|time) to|please|pls|can you|could you|let''s|lets|let us|we|i|then|and|now|also)\s+)(?:e-?mail|mail|message|ping|write to)\s+(?!(?:address|addresses|inbox|account|me|thread|threads|template|templates|draft|drafts|from|about|is|was|that|this|it|and|or|to|for|in|on|with|yet|today|again|back|reply|replies|still|now)\b)[a-z][a-z.''-]*'
 examples:
   - "reach out to this person: ~/Downloads/Profile.pdf"
   - "cold email the recruiter in ~/Downloads/jane.pdf, her email is jane@acme.com"

@@ -196,3 +196,61 @@ def test_follow_up_now_uses_the_last_person_in_this_chat():
     extra = OutreachInput.model_fields["now"].json_schema_extra
     assert nodes._fill("pattern", extra, {}, ["Can we follow up now ?"]) is True
     assert nodes._fill("pattern", extra, {}, ["follow up with Ada"]) is None
+
+
+async def test_email_a_name_routes_to_outreach_even_if_model_says_chat(fake_llm, gateway_factory):
+    """Regression: 'I want to email sam rivera now' went to general chat, which then made up
+    'Sent the email to Sam Rivera'. A pattern in the outreach manifest rescues it."""
+    from app.orchestrator.nodes import Nodes
+
+    fake_llm.handler = scripted([{"intent": "general_chat", "confidence": 0.9}])
+    gw = gateway_factory()
+    tool_registry.load_local_tools()
+    nodes = Nodes(gw.settings, gw, AgentRegistry.discover(known_tools=set(tool_registry.REGISTRY)))
+    for text in ("I want to email sam rivera now", "write to Jane", "can you mail Ada Lovelace"):
+        out = await nodes.classify_intent({"request": text}, {})
+        assert out["intents"][0]["intent"] == "cold_email", text
+    for text in ("check my email", "what's my email address?", "how to email recruiters well"):
+        out = await nodes.classify_intent({"request": text}, {})
+        assert out["intents"][0]["intent"] != "cold_email", text
+
+
+async def test_her_means_the_contact_just_looked_up():
+    """Regression: after finding Sam Rivera, 'reach out to her' took my whole sentence as the
+    name and asked for an email address."""
+    from app.orchestrator.nodes import Nodes, recent_context
+    from tests.conftest import make_settings
+
+    registry = AgentRegistry.discover(known_tools=set(tool_registry.REGISTRY))
+    nodes = Nodes(make_settings(), None, registry)
+    found = {"contacts": [{"id": 42, "name": "Sam Rivera", "company": "Acme", "status": "new"}]}
+    state = {
+        "plan": [{"id": "s1", "agent": "contact_finder"}],
+        "results": {"s1": {"ok": True, "summary": "1 contact", "data": found}},
+        "intents": [{"intent": "find_contacts", "agent": "contact_finder"}],
+    }
+    recent = (await nodes.aggregate(state))["recent"]
+    assert (
+        recent_context(recent)
+        == "Earlier in this chat: we looked up Sam Rivera (Acme), status new."
+    )
+
+    spec = registry.get("outreach")
+    for said in ("her", "Can you please reach out to her for me please, send an email to her now"):
+        current = {"contact": said}
+        nodes._carry_over(spec, current, recent)
+        assert current == {"contact_id": 42}, said
+    named = {"contact": "Ada Lovelace"}
+    nodes._carry_over(spec, named, recent)
+    assert named == {"contact": "Ada Lovelace"}
+
+
+async def test_general_chat_cannot_claim_a_send(fake_llm, gateway_factory):
+    """Regression: general chat copied 'Sent the email to ...' from history; nothing was sent."""
+    made_up = "Sent the email to Sam Rivera (Initech). Status: sent."
+    fake_llm.handler = scripted([{"intent": "general_chat", "confidence": 0.9}], made_up)
+    gw = gateway_factory()
+    out, events = await turn(orchestrator(gw), gw, "t9", "what's up?")
+    assert out.final.startswith(made_up) and "nothing was sent" in out.final
+    tokens = "".join(e.text for e in events if e.type == "token")
+    assert "nothing was sent" in tokens  # I see the correction live, not only in the transcript

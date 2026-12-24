@@ -116,7 +116,9 @@ class Nodes:
         if not model_found_task:  # keywords rescue a miss; they never add a second intent
             low = request.lower()
             for spec in self.registry.chat_agents():
-                if any(k.lower() in low for k in spec.manifest.keywords):
+                if any(k.lower() in low for k in spec.manifest.keywords) or any(
+                    re.search(p, request, re.I) for p in spec.manifest.patterns
+                ):
                     for intent in spec.manifest.intents:
                         scores[intent] = max(scores.get(intent, 0.0), 0.6)
         task = {i: c for i, c in scores.items() if i != FALLBACK_INTENT}
@@ -186,9 +188,11 @@ class Nodes:
         """'follow up now' names nobody: use the person the last outreach in this chat was
         about. Only when this turn gives no person of its own."""
         fields = spec.input_model.model_fields
-        last = recent.get("outreach") or {}
+        last = last_person(recent)
         if "contact_id" not in fields or not last.get("contact_id"):
             return
+        if is_reference(current.get("contact")):  # "her", or my whole sentence copied
+            current.pop("contact")
         if any(current.get(k) for k in ("contact_id", "contact", "email", "profile", "batch")):
             return  # this turn names its own person, or a company's people
         current["contact_id"] = last["contact_id"]
@@ -402,20 +406,53 @@ class Nodes:
             r = results.get(step["id"], {})
             data = r.get("data") or {}
             if r.get("ok") and step["agent"] == "outreach" and data.get("contact_id"):
-                recent["outreach"] = {
-                    k: data.get(k) for k in ("contact_id", "name", "company", "email", "status")
+                recent["person"] = {
+                    "via": "emailed",
+                    **{
+                        k: data.get(k) for k in ("contact_id", "name", "company", "email", "status")
+                    },
                 }
+            elif r.get("ok") and step["agent"] == "contact_finder":
+                found = data.get("contacts") or []
+                if len(found) == 1:  # one person shown: "email her" now means them
+                    c = found[0]
+                    recent["person"] = {
+                        "via": "looked up",
+                        "contact_id": c.get("id"),
+                        **{k: c.get(k) for k in ("name", "company", "email", "status")},
+                    }
         return {"final": final, "messages": [AIMessage(content=final)], "recent": recent}
 
 
+def last_person(recent: dict) -> dict:
+    """The person this chat last emailed or looked up (older chats stored it as 'outreach')."""
+    return recent.get("person") or recent.get("outreach") or {}
+
+
+PRONOUN = re.compile(
+    r"^(?:to\s+)?(?:her|him|them|she|he|they|this person|that person|the same person|"
+    r"this contact|that contact|the contact|this guy|that guy)$",
+    re.I,
+)
+
+
+def is_reference(value: Any) -> bool:
+    """True for a 'name' that only points back ("her") or is a whole sentence the model
+    copied instead of extracting a name ("Can you please reach out to her ...")."""
+    if not isinstance(value, str):
+        return False
+    v = value.strip().strip(".!?,")
+    return bool(PRONOUN.match(v)) or len(v.split()) > 6
+
+
 def recent_context(recent: dict) -> str:
-    """One line about the person the last outreach in this chat was about, for routing."""
-    last = recent.get("outreach") or {}
+    """One line about the person this chat last emailed or looked up, for routing."""
+    last = last_person(recent)
     if not last.get("name"):
         return ""
     who = last["name"] + (f" ({last['company']})" if last.get("company") else "")
     status = f", status {last['status']}" if last.get("status") else ""
-    return f"Earlier in this chat: we emailed {who}{status}."
+    return f"Earlier in this chat: we {last.get('via', 'emailed')} {who}{status}."
 
 
 def _stream_text(text: str, size: int = 24) -> None:
