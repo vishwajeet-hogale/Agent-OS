@@ -41,6 +41,9 @@ MAX_REVISIONS = 8
 # a role/title must be this close to one resume label, and this much closer than the next
 # (measured with nomic-embed-text: "Senior Manager in Perception" 0.63 vs 0.47; "CEO" 0.53 vs 0.51)
 LABEL_MIN, LABEL_MARGIN = 0.42, 0.05
+# resumes tailored to past jobs are nearly the same text: content must lead the next distinct
+# resume by this much (by meaning) to count, e.g. 0.756 vs 0.711; most leads are under 0.01
+CONTENT_MARGIN = 0.02
 BATCH_LIST = 30  # people shown when I ask to email a company's people
 # recruiters and HR: their title says nothing about which resume fits
 NON_TECH_TITLE = re.compile(
@@ -635,7 +638,15 @@ def build_graph(ctx: AgentContext, checkpointer=None):
                 + (f", sent as {sent_as}" if sent_as and sent_as != got.path.name else ""),
             }
         )
-        return {"resume": {"path": str(got.path), "variant": got.variant, "reason": got.reason}}
+        role_template = resume_pick.role_template(job, settings.outreach.resume) if job else None
+        return {
+            "resume": {
+                "path": str(got.path),
+                "variant": got.variant,
+                "reason": got.reason,
+                "template": role_template,
+            }
+        }
 
     def after_draft(state: State) -> str:
         return "finish" if state.get("skip_reason") else "approve"
@@ -649,9 +660,11 @@ def build_graph(ctx: AgentContext, checkpointer=None):
         resume = resume_pick.Pick(Path(r["path"]), r["variant"], r["reason"]) if r else None
         resume_hint = settings.outreach.resume.template_for.get(resume.variant) if resume else None
         from_role = bool(r) and r.get("reason", "").startswith("the job")
+        role_hint = r.get("template") if r else None  # from the role I named
         category = (
             pick_category(profile.get("template_hint"), cats)
             # a role I named this time beats the first email's template ("perception" -> CV)
+            or pick_category(role_hint, cats)
             or (pick_category(resume_hint, cats) if from_role else None)
             or outreach.get("category")  # a follow-up keeps the first email's template
             or pick_category(resume_hint, cats)
@@ -740,6 +753,34 @@ def build_graph(ctx: AgentContext, checkpointer=None):
                 return v
         return None
 
+    async def content_pick(
+        query: str, found: dict[str, Path], config: RunnableConfig
+    ) -> tuple[str, float, float] | None:
+        """The resume whose content is closest to `query` (keywords + meaning), only when it
+        clearly leads the next distinct one. Identical copies score the same: counted once."""
+        if "resumes.search" not in tools.allowed:
+            return None
+        try:
+            await tools.call("resumes.index", {}, config=config)
+            hits = await tools.call("resumes.search", {"query": query}, config=config)
+        except Exception as e:
+            log.info("resume content search skipped: %s", e.__class__.__name__)
+            return None
+        ok = {str(p.resolve()): v for v, p in found.items()}
+        ranked, seen = [], set()
+        for h in hits:
+            v = ok.get(str(Path(h["file_path"]).expanduser().resolve()))
+            key = (h["score"], h["keyword"])
+            if v is None or key in seen:
+                continue
+            seen.add(key)
+            ranked.append((v, float(h["score"])))
+        if not ranked:
+            return None
+        best, top = ranked[0]
+        runner_up = max((sc for _, sc in ranked[1:]), default=0.0)
+        return (best, top, runner_up) if top - runner_up >= CONTENT_MARGIN else None
+
     async def label_pick(text: str, found: dict[str, Path], config: RunnableConfig) -> str | None:
         """My role resume whose label (name + focus words) is closest in meaning to `text`,
         only with a clear winner: a CEO's or a recruiter's title is close to none of them."""
@@ -795,15 +836,18 @@ def build_graph(ctx: AgentContext, checkpointer=None):
         # 2. the job, then their title, then what they do: my role resumes' focus words
         #    (typos allowed), else the closest role by meaning. My resumes share most of their
         #    text, so comparing whole resumes can't tell them apart; their labels can.
+        #    With no role resumes (only ones tailored to past jobs), their content decides.
         tech_title = "" if NON_TECH_TITLE.search(title) else title
-        for text, what in (
-            (short_job, "the job"),
-            (tech_title, "their title"),
-            (facts, "what they do"),
-        ):
+        roles = resume_pick.has_role_resumes(found, rc)
+        for text, what in ((job, "the job"), (tech_title, "their title"), (facts, "what they do")):
             if not text:
                 continue
-            if m := resume_pick.by_focus(text, found, rc):
+            if not roles:
+                if got := await content_pick(text, found, config):
+                    v, top, runner_up = got
+                    return pick(v, f"{what}: closest by content ({top:.2f} vs {runner_up:.2f})")
+                continue
+            if m := resume_pick.by_focus(text[:300], found, rc):
                 return pick(m[0], f"{what} mentions {m[1]}")
             if v := await label_pick(text, found, config):
                 return pick(v, f"{what} is closest to {v} (meaning)")
@@ -812,6 +856,8 @@ def build_graph(ctx: AgentContext, checkpointer=None):
             return pick(v, f"{company} is in {sector.replace('_', ' ')}")
         if rc.default in found:
             return pick(rc.default, "default (nothing more specific matched)")
+        if not rc.default and (v := resume_pick.newest(found)):
+            return pick(v, "your newest resume (nothing more specific stood out)")
         return None
 
     async def chat_notes(contact: dict, config: RunnableConfig) -> list[str]:

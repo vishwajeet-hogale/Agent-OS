@@ -80,8 +80,8 @@ outreach:
   reach_out_again_days: 7         # "reach out" to someone already emailed: only this long after the last email
   resume:                         # which resume from paths.resumes each cold email attaches
     enabled: true
-    folders: [~/Desktop/JobHunt/Resumes, ~/Desktop/JobHunt/Downloaded]   # earlier folder wins a name clash
-    default: General              # when nothing below matches
+    folders: [~/Desktop/JobHunt/Downloaded]   # my latest resumes; earlier folder wins a name clash
+    default: ""                   # when nothing below matches; "" = my newest resume
     focus:                        # variant -> words in the person's title (or profile)
       Perception: [perception, vision, camera, lidar, radar, sensor, sensing, 3d, mapping, localization, slam, tracking, detection, segmentation]
       CV: [computer vision, image, video, imaging, visual]
@@ -98,7 +98,7 @@ outreach:
     rename: "VishwajeetHogale.pdf"   # name the recipient sees ({company} allowed); files are not renamed
 
 paths:
-  resumes: ~/Desktop/JobHunt/Resumes
+  resumes: ~/Desktop/JobHunt/Downloaded
   interviews: null                # optional folder to import notes from; notes live in Postgres
   linkedin_pdfs: ~/Desktop/JobHunt/LinkedIn   # drop LinkedIn profile PDFs here; say "reach out to jane-doe.pdf"
   skills: ./skills

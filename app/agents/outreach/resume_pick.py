@@ -10,8 +10,11 @@ Decided in code, in this order, so the choice is predictable and explained on th
 3. the job I named, then their title, then what they do: a variant's focus words
    (config: outreach.resume.focus; typos allowed), else the variant whose label is clearly
    closest in meaning (resumes.closest_focus)
+   With no role resumes in my folders (only resumes tailored to past jobs), the job, title
+   or profile is matched against their content instead (resumes.search), counting copies
+   once, and only a clear lead counts.
 4. their company's sector (config: outreach.resume.sector_focus)
-5. the default variant
+5. the default variant; with `default: ""`, my newest resume
 """
 
 from __future__ import annotations
@@ -241,9 +244,28 @@ def by_focus(text: str, found: dict[str, Path], cfg: ResumePickSettings) -> tupl
     return (best[1], ", ".join(best[2][:3])) if best else None
 
 
+def has_role_resumes(found: dict[str, Path], cfg: ResumePickSettings) -> bool:
+    """Do my folders have role resumes (Perception, Infra, ... in outreach.resume.focus)?"""
+    return any(v in found for v in cfg.focus)
+
+
 def eligible(found: dict[str, Path], cfg: ResumePickSettings) -> list[str]:
-    """Variants that suit anyone (not made for one company)."""
-    return [v for v in found if v in cfg.focus or v == cfg.default]
+    """Variants that suit anyone: my role resumes (focus/default) if I have them, else all of
+    them (a folder of resumes tailored to past jobs, all with my latest projects)."""
+    roles = [v for v in found if v in cfg.focus or v == cfg.default]
+    return roles or list(found)
+
+
+def newest(found: dict[str, Path]) -> str | None:
+    """The most recently changed resume."""
+    return max(found, key=lambda v: found[v].stat().st_mtime) if found else None
+
+
+def role_template(text: str, cfg: ResumePickSettings) -> str | None:
+    """The template my focus words point to for this role ('perception' -> computer vision),
+    whether or not a resume of that role is in my folders."""
+    best = by_focus(text, {v: Path(v) for v in cfg.focus}, cfg)
+    return cfg.template_for.get(best[0]) if best else None
 
 
 def sector_of(company: str | None, sectors: dict) -> str | None:

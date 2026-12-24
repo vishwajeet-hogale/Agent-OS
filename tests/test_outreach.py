@@ -1040,3 +1040,78 @@ async def test_a_role_i_name_sets_the_template_even_for_a_follow_up(
     ev = await first_approval(events)
     assert ev.payload["tool_args"]["attachment_path"].endswith("VishwajeetHogalePerception.pdf")
     assert ev.payload["display"]["category"] == "Computer Vision & Deep Learning"
+
+
+async def test_only_tailored_resumes_pick_by_content_else_the_newest(
+    fake_llm, gateway_factory, pg_engine, coldmail, tmp_path, monkeypatch
+):
+    """A folder of resumes made for past jobs (no Perception/Infra/... ones): the job or title
+    is matched to their content, a clear lead only; otherwise my newest resume."""
+    import os
+
+    from app.tools.db_tools import upsert_contact
+
+    fake_llm.handler = handler
+    gw = gateway_factory()
+    for i, name in enumerate(("Me_Acme_Robots", "Me_Beta_Copy", "Me_Gamma_Infra")):
+        f = tmp_path / f"{name}.pdf"
+        f.write_bytes(b"%PDF-1.4 test")
+        os.utime(f, (1_000_000 + i, 1_000_000 + i))  # Gamma is the newest
+    cfg = {
+        "enabled": True,
+        "folders": [str(tmp_path)],
+        "default": "",  # my newest resume
+        "focus": {"Perception": ["perception"]},  # no Perception file: content decides
+        "template_for": {"Perception": "computer vision"},
+        "rename": "VishwajeetHogale{company}.pdf",
+    }
+    graph = outreach_graph(gw, pg_engine, dry_run=False, resume=cfg)
+
+    async def index():
+        return {}
+
+    async def search(query):
+        def hit(n, s):
+            return {
+                "variant": n,
+                "file_path": str(tmp_path / f"{n}.pdf"),
+                "score": s,
+                "keyword": 0.5,
+                "fused": s,
+            }
+
+        if "robot" in query.lower():  # a clear lead; Beta is an identical copy of Acme
+            return [
+                hit("Me_Acme_Robots", 0.75),
+                hit("Me_Beta_Copy", 0.75),
+                hit("Me_Gamma_Infra", 0.70),
+            ]
+        return [hit("Me_Acme_Robots", 0.651), hit("Me_Gamma_Infra", 0.649)]  # a near tie
+
+    for name, fn in (("resumes.index", index), ("resumes.search", search)):
+        monkeypatch.setitem(
+            tool_registry.REGISTRY,
+            name,
+            ToolSpec(name=name, description="", side_effect="read", func=fn),
+        )
+    a = await upsert_contact(
+        {"name": "Al Ng", "email": "al@z.io", "company": "Z", "title": "Robotics Engineer"}
+    )
+    _, events = await run(
+        graph, gw, pg_engine, "c1", {"contact_id": a["contact"]["id"], "job": "robot learning"}
+    )
+    ev = await first_approval(events)
+    assert ev.payload["tool_args"]["attachment_path"].endswith("Me_Acme_Robots.pdf")
+    assert "the job: closest by content (0.75 vs 0.70)" in ev.payload["display"]["resume"]
+    assert ev.payload["tool_args"]["attachment_name"] == "VishwajeetHogaleZ.pdf"
+
+    b = await upsert_contact(
+        {"name": "Bo Li", "email": "bo@z.io", "company": "Z", "title": "Staff Engineer"}
+    )
+    _, events = await run(
+        graph, gw, pg_engine, "c2", {"contact_id": b["contact"]["id"], "job": "Perception focused"}
+    )
+    ev = await first_approval(events)  # near tie -> newest; the role still picks the CV template
+    assert ev.payload["tool_args"]["attachment_path"].endswith("Me_Gamma_Infra.pdf")
+    assert "your newest resume" in ev.payload["display"]["resume"]
+    assert ev.payload["display"]["category"] == "Computer Vision & Deep Learning"

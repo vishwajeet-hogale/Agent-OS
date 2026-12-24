@@ -103,3 +103,20 @@ async def test_closest_focus_ranks_my_role_resumes(resume_dir, pg_engine):
     assert {r["variant"] for r in ranked} == {"Perception", "Infra"}
     assert ranked[0]["score"] >= ranked[1]["score"]
     assert await vectors.closest_focus("   ") == []
+
+
+async def test_full_index_drops_folders_no_longer_configured(
+    resume_dir, pg_engine, tmp_path_factory
+):
+    from app.tools.deps import deps
+
+    extra = tmp_path_factory.mktemp("downloaded")
+    (extra / "Me_New.pdf").write_text("Latest projects: multi-agent systems, MCP, LangGraph.")
+    deps().settings.outreach.resume.folders = [resume_dir, extra]
+    await vectors.index_resumes()
+    deps().settings.outreach.resume.folders = [extra]  # only my latest folder now
+    deps().settings.paths.resumes = None
+    out = await vectors.index_resumes()
+    assert sorted(out["removed"]) == sorted(RESUMES)
+    hits = await vectors.search_resumes("multi-agent systems", mode="keyword")
+    assert [h["variant"] for h in hits] == ["Me_New"]

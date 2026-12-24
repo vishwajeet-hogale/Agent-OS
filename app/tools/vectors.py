@@ -202,11 +202,13 @@ async def index_resumes(folder: str | None = None, rebuild: bool = False) -> dic
                     for i, (c, v) in enumerate(zip(chunks, vectors, strict=True))
                 ],
             )
-        # only drop files from the folders indexed now (one folder may be indexed on its own)
+        # only drop files from the folders indexed now (one folder may be indexed on its own);
+        # indexing them all also drops folders no longer configured
         removed = [
             v
             for v in existing
-            if v not in seen and any(str(Path(paths[v]).resolve()).startswith(u) for u in under)
+            if v not in seen
+            and (folder is None or any(str(Path(paths[v]).resolve()).startswith(u) for u in under))
         ]
         if removed:
             await conn.execute(
