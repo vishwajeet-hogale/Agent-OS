@@ -808,6 +808,9 @@ def test_reach_out_again_after_seven_days():
     # the sequence is over: reach out again after 7 days
     assert decide_step(done, now, manual=True)[0] == "reach_out"
     assert "reach out" in decide_step(done, now, manual=True, want="follow_up")[1]
+    just_done = {**done, "last_sent_at": "2026-12-30T00:06:00+00:00"}
+    step, why = decide_step(just_done, now, manual=True)
+    assert step is None and why.startswith("the first email and both follow-ups were sent")
     # never to someone who replied; the scheduler never sends a reach-out by itself
     assert decide_step({**old, "status": "replied"}, now, manual=True, want="reach_out")[0] is None
     assert decide_step(done, now)[0] is None

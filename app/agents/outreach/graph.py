@@ -149,6 +149,8 @@ def decide_step(
         why = f"last emailed {last_at.date().isoformat()}; you can reach out again on {again_at.date().isoformat()}"  # type: ignore[union-attr]
         if want != "reach_out" and follow is not None and due_at is not None:
             why += f" (next follow-up is due {due_at.date().isoformat()})"
+        elif follow is None:
+            why = "the first email and both follow-ups were sent; " + why
         return None, why
     return follow, ""
 
